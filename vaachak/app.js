@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -836,7 +836,11 @@ async function loadData() {
   S.counts = {};
   const docs = await DB.all('docs');
   for (const d of docs) S.counts[d.cid] = (S.counts[d.cid] || 0) + 1;
-  if (S.cid) S.docs = (await DB.byCid(S.cid)).sort((a, b) => a.order - b.order);
+  if (S.cid) {
+    S.docs = (await DB.byCid(S.cid)).sort((a, b) => a.order - b.order);
+    const dr = await DB.get('texts', 'draft:' + S.cid);
+    S.draftN = dr && dr.pages ? dr.pages.length : 0;
+  }
 }
 
 /* ---------------------------------------------------------------- rendering */
@@ -851,7 +855,7 @@ function setMode(m) {
   document.documentElement.dataset.mode = m;
   lsSet('vk_mode', m);
   $('#modeBtn').innerHTML = m === 'dark' ? IC.sun : IC.moon;
-  $('#themeColor').content = m === 'dark' ? '#0A0D0C' : '#F5F5F7';
+  $('#themeColor').content = m === 'dark' ? '#000000' : '#F5F5F7';
 }
 
 function setupCardHTML() {
@@ -916,6 +920,7 @@ function containerHTML() {
       <button class="tile gb" data-act="addtext">${IC.text}Type text</button>
       <button class="tile gb" data-act="addpaste">${IC.paste}Paste</button>
       <button class="tile gb" data-act="scan">${IC.camera}Scan</button></div>`;
+  if (S.draftN) h += `<div class="card gb install"><div class="t"><b>Unfinished scan</b>${S.draftN} ${S.draftN === 1 ? 'page is' : 'pages are'} saved.</div><button class="btn primary" data-act="draftgo">Continue</button><button class="mini" data-act="draftx" aria-label="Discard unfinished scan">${IC.trash}</button></div>`;
   if (!S.docs.length) h += `<div class="empty">${IC.file}<p><b>This container is empty</b></p><p>Add files, type or paste text, or scan a page.</p></div>`;
   else h += `<p class="hint">Press and hold a document, then move it to change the order.</p><div id="docList">${S.docs.map(docRowHTML).join('')}</div>`;
   return h;
@@ -1138,6 +1143,36 @@ function nowName(prefix) {
   return prefix + ' ' + new Date().toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true });
 }
 
+const fmtSize = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+
+/* Add files: choose files as many times as you like, they all collect in a list, then add them together */
+function addFilesFlow() {
+  const picked = [];
+  const fi = $('#fileIn');
+  const sh = sheet('', true);
+  const paint = () => {
+    sh.el.innerHTML = `<h3>Add files</h3>
+      <p class="hint">Tap <b>Choose files</b>. To pick many at once, touch and hold one file, then tap the others. You can also tap Choose again and again. Every file you pick collects in the list below.</p>
+      <button class="btn primary block" data-x="choose">${IC.file} ${picked.length ? 'Choose more files' : 'Choose files'}</button>
+      ${picked.length ? `<div class="tray">${picked.map((f, i) => `<div class="trow"><span>${esc(f.name)}<small>${fmtSize(f.size)}</small></span><button class="mini" data-x="rm" data-i="${i}" aria-label="Remove ${esc(f.name)}">${IC.close}</button></div>`).join('')}</div>` : ''}
+      <div class="acts"><button class="btn" data-x="cancel">Cancel</button>${picked.length ? `<button class="btn primary" data-x="go">Add ${picked.length} ${picked.length === 1 ? 'file' : 'files'}</button>` : ''}</div>`;
+  };
+  fi.onchange = () => {
+    for (const f of fi.files) if (!picked.some(p => p.name === f.name && p.size === f.size && p.lastModified === f.lastModified)) picked.push(f);
+    fi.value = '';
+    paint();
+  };
+  sh.el.addEventListener('click', e => {
+    const b = e.target.closest('[data-x]'); if (!b) return;
+    const x = b.dataset.x;
+    if (x === 'choose') { fi.value = ''; fi.click(); }
+    else if (x === 'rm') { picked.splice(+b.dataset.i, 1); paint(); }
+    else if (x === 'cancel') { fi.onchange = null; sh.close(); }
+    else if (x === 'go') { const list = picked.slice(); fi.onchange = null; sh.close(); importFiles(list); }
+  });
+  paint();
+}
+
 async function addTextDoc(initial) {
   const pasteBtn = `<button class="btn block" style="margin-top:.6rem" id="pasteNow">${IC.paste} Paste copied text</button>`;
   const sh = sheet(`<h3>Add text</h3><label for="tName">Name</label><input class="field" id="tName" value="${esc(nowName('Text'))}" autocomplete="off">
@@ -1170,17 +1205,47 @@ async function pasteDirect() {
   } else addTextDoc();
 }
 
-function scanFlow() {
-  const pages = [];
+async function saveDraft(cid, pages) {
+  const id = 'draft:' + cid;
+  await DB.req(['texts', 'imgs'], 'readwrite', t => {
+    t.objectStore('imgs').delete(IDBKeyRange.bound(id + ':', id + ':￿'));
+    t.objectStore('texts').put({ id, cid, pages: pages.map(p => p.text) });
+    pages.forEach((p, i) => t.objectStore('imgs').put({ id: id + ':' + i, blob: p.blob }));
+  });
+}
+async function clearDraft(cid) {
+  const id = 'draft:' + cid;
+  await DB.req(['texts', 'imgs'], 'readwrite', t => {
+    t.objectStore('imgs').delete(IDBKeyRange.bound(id + ':', id + ':￿'));
+    t.objectStore('texts').delete(id);
+  });
+}
+async function loadDraft(cid) {
+  const t = await DB.get('texts', 'draft:' + cid);
+  if (!t || !t.pages.length) return null;
+  const imgs = await DB.imgsOf('draft:' + cid);
+  imgs.sort((a, b) => +a.id.split(':').pop() - +b.id.split(':').pop());
+  return t.pages.map((text, i) => ({ text, blob: imgs[i] && imgs[i].blob }));
+}
+
+/* Scan a document of any number of pages. Pages are kept safely as you go. */
+function scanFlow(initial) {
+  const cid = S.cid;
+  const pages = initial ? initial.slice() : [];
   const cam = $('#camIn'), gal = $('#galIn');
   const sh = sheet('', true);
+  const urls = [];
   const paint = () => {
-    sh.el.innerHTML = `<h3>Scan document</h3>
-      <p class="hint">${pages.length ? `${pages.length} ${pages.length === 1 ? 'page is' : 'pages are'} ready.` : 'Take a photo of the page. Vaachak straightens it, cleans it, and reads the text.'}</p>
-      <button class="btn primary block" data-x="cam">${IC.camera} Take a photo</button>
-      <button class="btn block" style="margin-top:.6rem" data-x="gal">${IC.file} Choose photos from gallery</button>
-      ${pages.length ? `<button class="btn gold block" style="margin-top:.6rem" data-x="done">Done: save ${pages.length} ${pages.length === 1 ? 'page' : 'pages'}</button>` : ''}
-      <div class="acts"><button class="btn" data-x="cancel">Cancel</button></div>`;
+    urls.forEach(u => URL.revokeObjectURL(u)); urls.length = 0;
+    const n = pages.length;
+    const thumbs = pages.map((p, i) => { const u = URL.createObjectURL(p.blob); urls.push(u); return `<figure><img src="${u}" alt="Page ${i + 1}"><figcaption>Page ${i + 1}</figcaption></figure>`; }).join('');
+    sh.el.innerHTML = `<h3>Scan document${n ? `: ${n} ${n === 1 ? 'page' : 'pages'}` : ''}</h3>
+      ${n ? `<div class="thumbs">${thumbs}</div>` : ''}
+      <p class="hint">${n ? 'Scan the next page, or tap Done when the whole document is scanned.' : 'Take a photo of page 1. Vaachak straightens it, cleans it and reads the text. Then you can add as many more pages as you need.'}</p>
+      <button class="btn primary block" data-x="cam">${IC.camera} ${n ? `Scan page ${n + 1}` : 'Take a photo'}</button>
+      <button class="btn block" style="margin-top:.6rem" data-x="gal">${IC.file} Choose photos from gallery (many at once)</button>
+      ${n ? `<button class="btn primary block" style="margin-top:.8rem" data-x="done">Done: save ${n} ${n === 1 ? 'page' : 'pages'}</button>` : ''}
+      <div class="acts">${n ? '<button class="btn" data-x="undo">Remove last page</button>' : ''}<button class="btn" data-x="cancel">${n ? 'Close, keep for later' : 'Cancel'}</button></div>`;
   };
   const handle = async files => {
     if (!files.length) return;
@@ -1193,21 +1258,24 @@ function scanFlow() {
         b.text(`Reading the text on page ${n}`);
         const text = await ocrCanvas(s.canvas, p => b.pct(0.1 + p * 0.9));
         pages.push({ blob: s.blob, text });
+        await saveDraft(cid, pages);
       }
     } catch (e) { toast('Could not scan: ' + (e.message || e), 4500); }
     b.close(); paint();
   };
+  const cleanup = () => { urls.forEach(u => URL.revokeObjectURL(u)); cam.onchange = null; gal.onchange = null; };
   sh.el.addEventListener('click', async e => {
     const b = e.target.closest('[data-x]'); if (!b) return;
     const x = b.dataset.x;
-    if (x === 'cancel') { sh.close(); return; }
+    if (x === 'cancel') { cleanup(); sh.close(); if (pages.length) { toast('Your scanned pages are kept. Continue from this container later.', 4500); await loadData(); render(); } return; }
     if (x === 'cam') { cam.value = ''; cam.onchange = () => handle([...cam.files]); cam.click(); }
     if (x === 'gal') { gal.value = ''; gal.onchange = () => handle([...gal.files]); gal.click(); }
+    if (x === 'undo') { pages.pop(); await (pages.length ? saveDraft(cid, pages) : clearDraft(cid)); paint(); }
     if (x === 'done') {
       const name = await askText({ title: 'Name this scan', label: 'Name', value: nowName('Scan'), ok: 'Save' });
       if (!name) return;
-      sh.close();
-      try { await saveDoc(S.cid, name, 'scan', pages.map(p => p.text), pages.map(p => p.blob)); toast('Scan saved.'); } catch (err) { toast(err.message, 4500); }
+      cleanup(); sh.close();
+      try { await saveDoc(cid, name, 'scan', pages.map(p => p.text), pages.map(p => p.blob)); await clearDraft(cid); toast('Scan saved.'); } catch (err) { toast(err.message, 4500); }
       await loadData(); render();
     }
   });
@@ -1357,10 +1425,12 @@ document.addEventListener('click', async e => {
   else if (a === 'playd') playDoc(t.dataset.did);
   else if (a === 'rend') renameDoc(t.dataset.did);
   else if (a === 'deld') deleteDoc(t.dataset.did, !!t.dataset.back);
-  else if (a === 'addfiles') { const fi = $('#fileIn'); fi.value = ''; fi.onchange = () => importFiles([...fi.files]); fi.click(); }
+  else if (a === 'addfiles') addFilesFlow();
   else if (a === 'addtext') addTextDoc();
   else if (a === 'addpaste') pasteDirect();
   else if (a === 'scan') scanFlow();
+  else if (a === 'draftgo') { const pgs = await loadDraft(S.cid); if (pgs) scanFlow(pgs); }
+  else if (a === 'draftx') { if (await confirmBox({ title: 'Discard scanned pages?', msg: 'The unfinished scan will be deleted.', ok: 'Discard' })) { await clearDraft(S.cid); await loadData(); render(); } }
 });
 
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); S.deferred = e; if (S.view === 'home' && !S.setup.running) render(); });
