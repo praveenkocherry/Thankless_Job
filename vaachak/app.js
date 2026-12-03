@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -64,13 +64,14 @@ const DB = {
   db: null,
   open() {
     return new Promise((res, rej) => {
-      const r = indexedDB.open('vaachak', 1);
+      const r = indexedDB.open('vaachak', 2);
       r.onupgradeneeded = () => {
         const d = r.result;
-        d.createObjectStore('containers', { keyPath: 'id' });
-        d.createObjectStore('docs', { keyPath: 'id' }).createIndex('cid', 'cid');
-        d.createObjectStore('texts', { keyPath: 'id' });
-        d.createObjectStore('imgs', { keyPath: 'id' });
+        if (!d.objectStoreNames.contains('containers')) d.createObjectStore('containers', { keyPath: 'id' });
+        if (!d.objectStoreNames.contains('docs')) d.createObjectStore('docs', { keyPath: 'id' }).createIndex('cid', 'cid');
+        if (!d.objectStoreNames.contains('texts')) d.createObjectStore('texts', { keyPath: 'id' });
+        if (!d.objectStoreNames.contains('imgs')) d.createObjectStore('imgs', { keyPath: 'id' });
+        if (!d.objectStoreNames.contains('audio')) d.createObjectStore('audio', { keyPath: 'id' });
       };
       r.onsuccess = () => { this.db = r.result; res(); };
       r.onerror = () => rej(r.error);
@@ -92,7 +93,9 @@ const DB = {
   byCid: cid => DB.req('docs', 'readonly', t => t.objectStore('docs').index('cid').getAll(cid)),
   imgsOf: id => DB.req('imgs', 'readonly', t => t.objectStore('imgs').getAll(IDBKeyRange.bound(id + ':', id + ':￿'))),
   async delDoc(id) {
-    await DB.req(['docs', 'texts', 'imgs'], 'readwrite', t => {
+    try { Prep.drop(id); } catch (_) {}
+    await DB.req(['docs', 'texts', 'imgs', 'audio'], 'readwrite', t => {
+      t.objectStore('audio').delete(IDBKeyRange.bound(id + ':', id + ':\uffff'));
       t.objectStore('docs').delete(id);
       t.objectStore('texts').delete(id);
       t.objectStore('imgs').delete(IDBKeyRange.bound(id + ':', id + ':￿'));
@@ -536,6 +539,7 @@ async function saveDoc(cid, name, kind, rawPages, imgs) {
   for (let i = 0; i < imgs.length; i++) if (imgs[i]) await DB.put('imgs', { id: id + ':' + i, blob: imgs[i] });
   await DB.put('docs', meta);
   SC.delete(id);
+  setTimeout(() => Prep.enqueue([id]), 0);
   return meta;
 }
 
@@ -570,8 +574,8 @@ const TTS = {
         else if (m.type === 'cleared') { const p = this.pend.get(m.id); if (p) { this.pend.delete(m.id); p.rej(new Error('cleared')); } }
       };
       w.onerror = () => rej(new Error('The voice engine could not start.'));
-      if (download) w.postMessage({ cmd: 'load', voices: Object.keys(VOICES), first: P.voice });
-      else w.postMessage({ cmd: 'start', voice: P.voice });
+      if (download) w.postMessage({ cmd: 'load', voices: Object.keys(VOICES), first: VOICES[P.voice] ? P.voice : 'female' });
+      else w.postMessage({ cmd: 'start', voice: VOICES[P.voice] ? P.voice : 'female' });
     });
     this.readyP.catch(() => { this.readyP = null; this.ready = false; try { this.w && this.w.terminate(); } catch (_) {} this.w = null; });
     return this.readyP;
@@ -585,6 +589,107 @@ const TTS = {
   },
   clear() { if (this.w) this.w.postMessage({ cmd: 'clear' }); }
 };
+
+/* ---------------------------------------------------------------- audio preparation (pre-rendered speech) */
+const f2i = f => { const o = new Int16Array(f.length); for (let i = 0; i < f.length; i++) { const s = Math.max(-1, Math.min(1, f[i])); o[i] = s < 0 ? s * 32768 : s * 32767; } return o; };
+const i2f = a => { const o = new Float32Array(a.length); for (let i = 0; i < a.length; i++) o[i] = a[i] / 32768; return o; };
+const hasLetters = t => /[A-Za-z0-9\u00c0-\u024f]/.test(t);
+const akey = (id, v, i) => id + ':' + v + ':' + i;
+const Prep = {
+  q: [], busy: false, cur: null, total: 0, done: 0, sI: 0, sN: 0, name: '', waits: new Map(), dropped: new Set(),
+  want: v => VOICES[v] ? v : 'female',
+  has(d) { return !!(d.aud && d.aud[this.want(P.voice)]); },
+  pending(id) { return this.cur === id || this.q.includes(id); },
+  enqueue(ids, front) {
+    if (!setupDone()) return;
+    for (const id of ids) {
+      this.dropped.delete(id);
+      if (this.cur === id) continue;
+      if (this.q.includes(id)) { if (front) { this.q = this.q.filter(x => x !== id); this.q.unshift(id); } continue; }
+      front ? this.q.unshift(id) : this.q.push(id); this.total++;
+    }
+    this.run();
+  },
+  enqueueMissing(docs) { const ids = docs.filter(d => !this.has(d)).map(d => d.id); if (ids.length) this.enqueue(ids); },
+  drop(id) {
+    this.dropped.add(id); this.q = this.q.filter(x => x !== id);
+    const w = this.waits.get(id); if (w) { this.waits.delete(id); w.forEach(f => f()); }
+  },
+  async ensure(id, v) {
+    const m = await DB.get('docs', id);
+    if (!m || (m.aud && m.aud[v]) || !setupDone()) return;
+    await new Promise(res => { if (!this.waits.has(id)) this.waits.set(id, []); this.waits.get(id).push(res); this.enqueue([id], true); });
+  },
+  async run() {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      while (this.q.length) {
+        const id = this.q.shift(); this.cur = id;
+        this.ui(true);
+        try { await this.doc(id); }
+        catch (e) { if (e && e.quota) { toast('The phone is out of storage, so audio could not be prepared.', 6000); this.q = []; } }
+        this.cur = null; this.done++;
+        const w = this.waits.get(id); if (w) { this.waits.delete(id); w.forEach(f => f()); }
+      }
+    } finally {
+      this.busy = false; this.cur = null; this.total = 0; this.done = 0;
+      this.waits.forEach(ws => ws.forEach(f => f())); this.waits.clear();
+      this.ui(true);
+    }
+  },
+  async doc(id) {
+    const m = await DB.get('docs', id);
+    if (!m) return;
+    const v = this.want(P.voice);
+    if (m.aud && m.aud[v]) return;
+    await TTS.start(false);
+    const data = await docData(id);
+    const idxs = [];
+    data.sents.forEach((s, i) => { if (hasLetters(speakable(s.t))) idxs.push(i); });
+    this.name = m.name; this.sN = idxs.length; this.sI = 0;
+    const t0 = performance.now();
+    const have = new Set(await DB.req('audio', 'readonly', t => t.objectStore('audio').getAllKeys(IDBKeyRange.bound(id + ':' + v + ':', id + ':' + v + ':\uffff'))));
+    let miss = 0;
+    for (const i of idxs) {
+      if (this.dropped.has(id)) return;
+      if (have.has(akey(id, v, i))) { this.sI++; continue; }
+      const text = speakable(data.sents[i].t);
+      let out = null, errs = 0;
+      for (;;) {
+        try { out = await TTS.gen(text, v); break; }
+        catch (e) { if (e.message === 'cleared') { await sleep(250); if (this.dropped.has(id)) return; continue; } if (++errs > 2) break; }
+      }
+      if (this.dropped.has(id)) return;
+      if (out && out.samples) {
+        try { await DB.put('audio', { id: akey(id, v, i), pcm: f2i(out.samples), sr: out.sr || 22050, t: text }); }
+        catch (e) { if (e && e.name === 'QuotaExceededError') { e.quota = true; } throw e; }
+      } else miss++;
+      this.sI++;
+      this.paint();
+    }
+    if (this.dropped.has(id)) return;
+    const m2 = await DB.get('docs', id);
+    if (!m2) return;
+    m2.aud = Object.assign({}, m2.aud, { [v]: { ms: Math.round(performance.now() - t0), n: idxs.length, miss } });
+    await DB.put('docs', m2);
+    const row = S.docs.find(d => d.id === id); if (row) row.aud = m2.aud;
+    this.ui(false);
+  },
+  pct() { return this.sN ? Math.min(100, Math.round(this.sI / this.sN * 100)) : 0; },
+  paint() {
+    const i = document.getElementById('prepI'); if (i) i.style.width = this.pct() + '%';
+    const t = document.getElementById('prepTxt'); if (t) t.textContent = this.label();
+    if (P.waitPrep && P.running) setStatus('Preparing audio ' + this.pct() + '%');
+  },
+  label() { return `Document ${Math.min(this.done + 1, this.total)} of ${this.total} · ${this.name} · ${this.pct()}%`; },
+  show(docs) { return this.busy && docs.some(d => this.pending(d.id)); },
+  ui(full) {
+    if (document.querySelector('.doc.dragging')) return;
+    if (S.view === 'container') render(); else if (full && S.view === 'home') render();
+  }
+};
+try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (_) {}
 
 /* ---------------------------------------------------------------- player */
 const P = {
@@ -637,7 +742,7 @@ const Player = {
     if (isNative(P.voice)) nativePump(); else pump();
   },
   hardStop(hide) {
-    P.token++;
+    P.token++; P.ensId = null; P.waitPrep = false;
     P.pumping = false; P.npumping = false; P.nqueued = 0;
     try { if (hasSpeech()) speechSynthesis.cancel(); } catch (_) {}
     for (const it of P.items) { try { it.src.stop(); } catch (_) {} }
@@ -657,7 +762,7 @@ const Player = {
     for (const it of P.items) { try { it.src.stop(); } catch (_) {} }
     P.items = []; if (TTS.w) TTS.clear();
     try { if (hasSpeech()) speechSynthesis.cancel(); } catch (_) {}
-    P.nqueued = 0; P.npumping = false;
+    P.nqueued = 0; P.npumping = false; P.waitPrep = false;
     P.nextStart = 0; P.gen = { d: ref.d, s: ref.s }; P.fresh = true; P.genDone = false; P.pumping = false;
     P.running = true;
     if (P.paused) { P.paused = false; try { await P.ctx.resume(); } catch (_) {} }
@@ -801,6 +906,25 @@ async function pump() {
       const sent = data.sents[ref.s];
       const text = speakable(sent.t);
       if (!/[A-Za-z0-9À-ɏ]/.test(text)) { P.gen = { d: ref.d, s: ref.s + 1 }; continue; }
+      if (VOICES[P.voice]) {
+        if (P.ensId !== dd.id) {
+          P.ensId = dd.id;
+          if (!Prep.has(await DB.get('docs', dd.id) || {})) {
+            P.waitPrep = true; setStatus('Preparing audio…');
+            await Prep.ensure(dd.id, P.voice);
+            P.waitPrep = false;
+            if (tk !== P.token) return;
+          }
+        }
+        const rec = await DB.get('audio', akey(dd.id, P.voice, ref.s));
+        if (tk !== P.token) return;
+        if (rec && rec.t === text) {
+          P.fresh = false;
+          schedule(ref, sent, { samples: i2f(rec.pcm), sr: rec.sr }, true);
+          P.gen = { d: ref.d, s: ref.s + 1 };
+          continue;
+        }
+      }
       const chunks = P.fresh ? chunkFirst(text) : [text];
       P.fresh = false;
       for (let ci = 0; ci < chunks.length; ci++) {
@@ -815,7 +939,6 @@ async function pump() {
           const r = P.rt || (P.rt = { g: 0, a: 0, n: 0 });
           r.g += out.ms.phon + out.ms.run; r.a += out.ms.audio; r.n++;
           lsSet('vk_rtf', (r.g / Math.max(1, r.a)).toFixed(2));
-          if (r.n >= 3 && r.g / r.a > 0.85 && autoSwitchVoice()) return;
         }
         schedule(ref, sent, out, ci === chunks.length - 1);
       }
@@ -956,6 +1079,7 @@ async function loadData() {
     S.docs = (await DB.byCid(S.cid)).sort((a, b) => a.order - b.order);
     const dr = await DB.get('texts', 'draft:' + S.cid);
     S.draftN = dr && dr.pages ? dr.pages.length : 0;
+    if (S.view === 'container') Prep.enqueueMissing(S.docs);
   }
 }
 
@@ -1016,7 +1140,8 @@ function docRowHTML(d) {
   const pct = d.sent ? Math.min(100, Math.round((d.pos / d.sent) * 100)) : 0;
   const isCur = playingDocId() === d.id;
   const on = isCur && !P.paused;
-  const meta = `${d.pageCount} ${d.pageCount === 1 ? 'page' : 'pages'} · ${d.words.toLocaleString('en-IN')} words`;
+  const au = Prep.has(d) ? ` · Audio ready (${(d.aud[Prep.want(P.voice)].ms / 1000).toFixed(1)} s)` : (Prep.pending(d.id) ? ' · Preparing audio…' : '');
+  const meta = `${d.pageCount} ${d.pageCount === 1 ? 'page' : 'pages'} · ${d.words.toLocaleString('en-IN')} words${au}`;
   return `<div class="doc gb ${isCur ? 'playing' : ''}" data-did="${d.id}">
     <span class="grip" aria-hidden="true">${IC.grip}</span>
     <button class="info" data-act="opend" data-did="${d.id}" aria-label="Open ${esc(d.name)}"><div class="dname">${esc(d.name)}</div><div class="dmeta">${meta}${pct ? ' · ' + pct + '% read' : ''}</div>${pct ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ''}</button>
@@ -1038,6 +1163,7 @@ function containerHTML() {
       <button class="tile gb" data-act="addpaste">${IC.paste}Paste</button>
       <button class="tile gb" data-act="scan">${IC.camera}Scan</button></div>`;
   if (S.draftN) h += `<div class="card gb install"><div class="t"><b>Unfinished scan</b>${S.draftN} ${S.draftN === 1 ? 'page is' : 'pages are'} saved.</div><button class="btn primary" data-act="draftgo">Continue</button><button class="mini" data-act="draftx" aria-label="Discard unfinished scan">${IC.trash}</button></div>`;
+  if (Prep.show(S.docs)) h += `<div class="card gb prep" role="status"><b>Preparing audio</b><span id="prepTxt">${esc(Prep.label())}</span><div class="bar"><i id="prepI" style="width:${Prep.pct()}%"></i></div></div>`;
   if (!S.docs.length) h += `<div class="empty">${IC.file}<p><b>This container is empty</b></p><p>Add files, type or paste text, or scan a page.</p></div>`;
   else h += `<p class="hint">Press and hold a document, then move it to change the order.</p><div id="docList">${S.docs.map(docRowHTML).join('')}</div>`;
   return h;
@@ -1530,6 +1656,7 @@ async function runSetup() {
     lsSet('vk_setup', SETUP_V);
     st.running = false; TTS.onProgress = null;
     toast('Voices are ready. Vaachak now works offline.', 4500);
+    if (S.view === 'container') Prep.enqueueMissing(S.docs);
     render();
   } catch (e) {
     st.running = false; TTS.onProgress = null;
@@ -1594,7 +1721,11 @@ async function init() {
     lsSet('vk_mig', '21');
     if (hasSpeech()) { P.voice = pickDefaultSys(); lsSet('vk_voice', P.voice); setTimeout(() => toast('Vaachak now uses the phone voice, so speech is smooth. Tap the voice button at the top to choose another voice.', 9000), 1500); }
   }
-  if (setupDone() && !isNative(P.voice)) setTimeout(() => { TTS.start(false).catch(() => { lsSet('vk_setup', '0'); render(); }); }, 800);
+  if (lsGet('vk_mig', '') !== '22') {
+    lsSet('vk_mig', '22');
+    if (setupDone()) { P.voice = 'female'; lsSet('vk_voice', 'female'); setTimeout(() => toast('The natural female voice is back, now prepared ahead of time so it plays smoothly. Open a container to start preparing.', 9000), 1500); }
+  }
+  if (setupDone()) setTimeout(() => { TTS.start(false).catch(() => { lsSet('vk_setup', '0'); render(); }); }, 800);
   try { if (window.caches) for (const k of await caches.keys()) if (k === 'transformers-cache') await caches.delete(k); } catch (_) {}
   if ('serviceWorker' in navigator) {
     const had = !!navigator.serviceWorker.controller;

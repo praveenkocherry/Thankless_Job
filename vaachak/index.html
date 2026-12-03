@@ -184,6 +184,10 @@ textarea.field{min-height:11rem;resize:vertical;line-height:1.5}
 .vrow small{color:var(--muted);font-size:.78rem;overflow-wrap:anywhere}
 .vrow.sel{border-color:var(--em);box-shadow:0 0 0 2px var(--em)}
 .vrow .chk{position:absolute;right:.8rem;top:.7rem;font-size:.75rem;font-weight:700;color:var(--em)}
+.prep{display:flex;flex-direction:column;gap:.15rem}
+.prep span{font-size:.85rem;color:var(--muted);overflow-wrap:anywhere}
+.prep .bar{height:.45rem}
+.prep .bar i{display:block;height:100%;background:var(--em);transition:width .2s}
 .spin{width:1.1rem;height:1.1rem;border-radius:50%;border:3px solid var(--surface3);border-top-color:var(--em);animation:sp 1s linear infinite;display:inline-block;vertical-align:-.2rem;margin-right:.4rem}
 @keyframes sp{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
