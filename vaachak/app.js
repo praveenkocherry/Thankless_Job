@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.2.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -34,6 +34,28 @@ const IC = {
   download: svg('<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>')
 };
 const VOICES = { female: 'Female', male: 'Male' };
+const isNative = v => String(v).startsWith('sys:');
+const hasSpeech = () => 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
+const voiceLabel = v => isNative(v) ? 'Phone voice' : (VOICES[v] || 'Female');
+async function loadVoices() {
+  if (!hasSpeech()) return [];
+  let v = speechSynthesis.getVoices();
+  if (v.length) return v;
+  await new Promise(r => { const t = setTimeout(r, 1500); speechSynthesis.addEventListener('voiceschanged', () => { clearTimeout(t); r(); }, { once: true }); });
+  return speechSynthesis.getVoices();
+}
+function sysVoices() {
+  if (!hasSpeech()) return [];
+  return speechSynthesis.getVoices().filter(v => /^en/i.test(v.lang))
+    .sort((x, y) => (y.localService - x.localService) || x.lang.localeCompare(y.lang) || x.name.localeCompare(y.name));
+}
+function pickDefaultSys() {
+  const l = sysVoices();
+  const prefs = [v => v.localService && /^en[-_]IN/i.test(v.lang), v => v.localService && /^en[-_]US/i.test(v.lang), v => v.localService && /^en[-_]GB/i.test(v.lang), v => v.localService, () => true];
+  for (const f of prefs) { const x = l.find(f); if (x) return 'sys:' + x.voiceURI; }
+  return 'sys:';
+}
+function sysVoiceObj(v) { const uri = String(v).slice(4); return uri ? (speechSynthesis.getVoices().find(x => x.voiceURI === uri) || null) : null; }
 const SETUP_V = '2'; // bump to make everyone download voices again
 const setupDone = () => lsGet('vk_setup', '0') === SETUP_V;
 
@@ -570,7 +592,7 @@ const P = {
   running: false, paused: false, genDone: false, pumping: false, cur: null, status: '', timer: null,
   voice: lsGet('vk_voice', 'female'), planKey: null, saveT: null
 };
-if (!VOICES[P.voice]) P.voice = 'female';
+if (!VOICES[P.voice] && !isNative(P.voice)) P.voice = 'female';
 
 function ensureAudio() {
   if (P.ctx) return;
@@ -594,8 +616,8 @@ function ensureAudio() {
 
 const Player = {
   async start(plan, di, si, key) {
-    if (!TTS.ready) {
-      if (!setupDone()) { toast('First download the voices on the home screen.'); return; }
+    if (!isNative(P.voice) && !TTS.ready) {
+      if (!setupDone()) { toast('First download the natural voices on the home screen, or choose a phone voice.'); return; }
       toast('Starting the voice. Please wait…');
       try { await TTS.start(false); } catch (e) { lsSet('vk_setup', '0'); toast('The voice needs to be downloaded again.'); render(); return; }
     }
@@ -612,11 +634,12 @@ const Player = {
     if (!P.timer) P.timer = setInterval(tick, 200);
     setStatus('Preparing…');
     updatePlayerUI();
-    pump();
+    if (isNative(P.voice)) nativePump(); else pump();
   },
   hardStop(hide) {
     P.token++;
-    P.pumping = false;
+    P.pumping = false; P.npumping = false; P.nqueued = 0;
+    try { if (hasSpeech()) speechSynthesis.cancel(); } catch (_) {}
     for (const it of P.items) { try { it.src.stop(); } catch (_) {} }
     P.items = [];
     TTS.clear();
@@ -632,17 +655,24 @@ const Player = {
   async seek(ref) {
     P.token++;
     for (const it of P.items) { try { it.src.stop(); } catch (_) {} }
-    P.items = []; TTS.clear();
+    P.items = []; if (TTS.w) TTS.clear();
+    try { if (hasSpeech()) speechSynthesis.cancel(); } catch (_) {}
+    P.nqueued = 0; P.npumping = false;
     P.nextStart = 0; P.gen = { d: ref.d, s: ref.s }; P.fresh = true; P.genDone = false; P.pumping = false;
     P.running = true;
     if (P.paused) { P.paused = false; try { await P.ctx.resume(); } catch (_) {} }
     setStatus('Preparing…');
     updatePlayerUI();
-    pump();
+    if (isNative(P.voice)) nativePump(); else pump();
   },
   async toggle(play) {
     if (!P.running) return;
     const want = play === undefined ? P.paused : play;
+    if (isNative(P.voice)) {
+      if (want && P.paused) { P.paused = false; this.seek(P.cur ? P.cur.ref : P.gen); }
+      else if (!want && !P.paused) { P.paused = true; savePosNow(); P.token++; P.nqueued = 0; P.npumping = false; try { speechSynthesis.cancel(); } catch (_) {} }
+      updatePlayerUI(); refreshRows(); return;
+    }
     if (want && P.paused) { P.paused = false; try { await P.ctx.resume(); } catch (_) {} try { await P.el.play(); } catch (_) {} }
     else if (!want && !P.paused) { P.paused = true; try { await P.ctx.suspend(); } catch (_) {} savePosNow(); }
     updatePlayerUI(); refreshRows();
@@ -671,12 +701,71 @@ const Player = {
     if (r.s > 4 || r.d === 0) this.seek({ d: r.d, s: 0 });
     else this.seek({ d: r.d - 1, s: 0 });
   },
-  setVoice(v) {
-    P.voice = v; lsSet('vk_voice', v);
+  async setVoice(v) {
+    P.voice = v; lsSet('vk_voice', v); P.rt = null;
     updatePlayerUI();
-    if (P.running && P.cur) this.seek(P.cur.ref);
+    if (P.running && (P.cur || P.gen)) {
+      if (!isNative(v) && !TTS.ready) {
+        setStatus('Starting the voice…');
+        try { await TTS.start(false); } catch (e) { toast('The natural voice could not start. Using the phone voice.'); P.voice = pickDefaultSys(); lsSet('vk_voice', P.voice); }
+      }
+      this.seek(P.cur ? P.cur.ref : P.gen);
+    }
   }
 };
+
+/* Phone voice: the phone's own speech engine. Nothing to compute, so it never stutters. */
+P.nu = [];
+async function nativePump() {
+  if (P.npumping) return;
+  P.npumping = true;
+  const tk = P.token;
+  try {
+    while (tk === P.token && P.running) {
+      if (P.nqueued >= 3) { await sleep(120); continue; }
+      const ref = P.gen, dd = P.plan[ref.d];
+      if (!dd) { P.genDone = true; break; }
+      const data = await docData(dd.id);
+      if (tk !== P.token) return;
+      if (ref.s >= data.sents.length) {
+        if (ref.d + 1 < P.plan.length) { P.gen = { d: ref.d + 1, s: P.plan[ref.d + 1].start || 0 }; continue; }
+        P.genDone = true; break;
+      }
+      const sent = data.sents[ref.s];
+      P.gen = { d: ref.d, s: ref.s + 1 };
+      const text = speakable(sent.t);
+      if (!/[A-Za-z0-9\u00c0-\u024f]/.test(text)) continue;
+      speakNative(text, ref, sent, tk);
+    }
+  } finally { if (tk === P.token) P.npumping = false; }
+  if (tk === P.token && P.genDone && P.nqueued <= 0) finishPlan();
+}
+function speakNative(text, ref, sent, tk) {
+  const u = new SpeechSynthesisUtterance(text);
+  const v = sysVoiceObj(P.voice);
+  if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'en-US';
+  u.rate = 1; u.pitch = 1;
+  P.nqueued++;
+  P.nu.push(u);
+  u.onstart = () => { if (tk !== P.token) return; setStatus(''); setCurrent({ ref, sent }); };
+  const done = () => {
+    P.nu = P.nu.filter(x => x !== u);
+    if (tk !== P.token) return;
+    P.nqueued--;
+    if (P.genDone && P.nqueued <= 0 && !P.npumping) finishPlan(); else nativePump();
+  };
+  u.onend = done;
+  u.onerror = e => { if (e && (e.error === 'canceled' || e.error === 'interrupted')) { P.nu = P.nu.filter(x => x !== u); return; } done(); };
+  speechSynthesis.speak(u);
+}
+
+function autoSwitchVoice() {
+  if (!hasSpeech() || P.noAuto) return false;
+  P.noAuto = true;
+  toast('This phone is too slow for the natural voice, so I switched to the phone voice. Tap the voice button to change.', 8000);
+  Player.setVoice(pickDefaultSys());
+  return true;
+}
 
 /* Only the very first sentence of a play session may be split, so the first words start sooner.
    Everything after that is spoken as whole sentences, which keeps the voice smooth. */
@@ -722,6 +811,12 @@ async function pump() {
           continue;
         }
         if (tk !== P.token) return;
+        if (out.ms) {
+          const r = P.rt || (P.rt = { g: 0, a: 0, n: 0 });
+          r.g += out.ms.phon + out.ms.run; r.a += out.ms.audio; r.n++;
+          lsSet('vk_rtf', (r.g / Math.max(1, r.a)).toFixed(2));
+          if (r.n >= 3 && r.g / r.a > 0.85 && autoSwitchVoice()) return;
+        }
         schedule(ref, sent, out, ci === chunks.length - 1);
       }
       P.gen = { d: ref.d, s: ref.s + 1 };
@@ -744,7 +839,7 @@ function schedule(ref, sent, out, last) {
 }
 
 function tick() {
-  if (!P.running) return;
+  if (!P.running || isNative(P.voice)) return;
   const now = P.ctx.currentTime;
   let cur = null;
   for (const it of P.items) { if (now >= it.start - 0.02 && now < it.end + 0.4) cur = it; }
@@ -876,6 +971,7 @@ function setMode(m) {
   document.documentElement.dataset.mode = m;
   lsSet('vk_mode', m);
   $('#modeBtn').innerHTML = m === 'dark' ? IC.sun : IC.moon;
+  $('#voiceHdr').innerHTML = IC.voice;
   $('#themeColor').content = m === 'dark' ? '#000000' : '#F5F5F7';
 }
 
@@ -887,8 +983,8 @@ function setupCardHTML() {
       <div class="prog"><i id="suBar" style="width:${Math.round(st.pct * 100)}%"></i></div>
       <div class="muted small-t" id="suTxt"><span class="spin"></span>${esc(st.text)}</div></div>`;
   }
-  return `<div class="card gb" id="setupCard"><b>Get the natural voices</b>
-    <p class="hint">One time only, about 100 MB. Please use Wi-Fi. After this, Vaachak works fully offline, with a male and a female voice.</p>
+  return `<div class="card gb" id="setupCard"><b>Natural voices (optional)</b>
+    <p class="hint">A one-time download of about 130 MB on Wi-Fi gives a male and a female natural voice that work offline. The phone voice works right now without any download.</p>
     ${st.error ? `<p style="color:var(--danger);font-weight:700">${esc(st.error)}</p>` : ''}
     <button class="btn gold block" data-act="setup">${IC.download} Download voices</button></div>`;
 }
@@ -1047,8 +1143,8 @@ function updatePlayerUI() {
   $('#pPrevDoc').innerHTML = IC.prev; $('#pNextDoc').innerHTML = IC.next;
   $('#pBack').innerHTML = IC.sentBack; $('#pFwd').innerHTML = IC.sentFwd;
   $('#pClose').innerHTML = IC.close;
-  $('#voiceBtn').innerHTML = `${IC.voice}<span>${VOICES[P.voice]}</span>`;
-  $('#voiceBtn').setAttribute('aria-label', `Voice: ${VOICES[P.voice]}. Tap to change.`);
+  $('#voiceBtn').innerHTML = `${IC.voice}<span>${voiceLabel(P.voice)}</span>`;
+  $('#voiceBtn').setAttribute('aria-label', `Voice: ${voiceLabel(P.voice)}. Tap to change.`);
   if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = P.paused ? 'paused' : 'playing'; } catch (_) {} }
 }
 
@@ -1371,6 +1467,33 @@ function autoScroll() {
   requestAnimationFrame(autoScroll);
 }
 
+async function voiceSheet() {
+  await loadVoices();
+  const sys = sysVoices();
+  const rtf = lsGet('vk_rtf', '');
+  const row = (v, title, sub) => `<button class="vrow ${P.voice === v ? 'sel' : ''}" data-v="${esc(v)}"><b>${esc(title)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}${P.voice === v ? '<span class="chk">Selected</span>' : ''}</button>`;
+  let h = `<h3>Choose a voice</h3>`;
+  h += row('female', 'Natural female', setupDone() ? 'Vaachak voice, works offline' : 'Needs the one-time download');
+  h += row('male', 'Natural male', setupDone() ? 'Vaachak voice, works offline' : 'Needs the one-time download');
+  if (rtf) h += `<p class="hint">Speed test of the natural voice on this phone: ${esc(rtf)}. Below 0.8 is smooth. Higher means short pauses.</p>`;
+  h += `<h3 style="margin-top:1rem">Phone voices</h3>`;
+  h += sys.length ? sys.map((v, i) => row('sys:' + v.voiceURI, `Phone voice ${i + 1}`, `${v.lang}${v.localService ? ' · works offline' : ' · needs internet'} · ${v.name}`)).join('') : row('sys:', 'Phone voice', 'Uses your phone settings');
+  h += `<p class="hint">Tap a voice to hear it. Add better phone voices in your phone's text-to-speech settings.</p><div class="acts"><button class="btn primary" data-x="close">Done</button></div>`;
+  const sh = sheet(h);
+  sh.el.addEventListener('click', async e => {
+    if (e.target.closest('[data-x]')) { if (!P.running) { try { speechSynthesis.cancel(); } catch (_) {} } sh.close(); return; }
+    const b = e.target.closest('[data-v]'); if (!b) return;
+    const v = b.dataset.v;
+    if (!isNative(v) && !setupDone()) { toast('Download the natural voices first, on the home screen.'); return; }
+    if (!isNative(v)) P.noAuto = true;
+    await Player.setVoice(v);
+    sh.el.querySelectorAll('.vrow').forEach(r => { const on = r.dataset.v === v; r.classList.toggle('sel', on); const c = r.querySelector('.chk'); if (c) c.remove(); if (on) r.insertAdjacentHTML('beforeend', '<span class="chk">Selected</span>'); });
+    if (isNative(v) && hasSpeech() && !P.running) {
+      try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance('Hello, this is how I sound.'); const ov = sysVoiceObj(v); if (ov) { u.voice = ov; u.lang = ov.lang; } speechSynthesis.speak(u); } catch (_) {}
+    }
+  });
+}
+
 /* ---------------------------------------------------------------- one-time setup (voices and tools) */
 async function runSetup() {
   const st = S.setup;
@@ -1426,7 +1549,7 @@ document.addEventListener('click', async e => {
   if (e.target.closest('#pPrevDoc')) { Player.prevDoc(); return; }
   if (e.target.closest('#pNextDoc')) { Player.nextDoc(); return; }
   if (e.target.closest('#pClose')) { Player.stop(); return; }
-  if (e.target.closest('#voiceBtn')) { Player.setVoice(P.voice === 'female' ? 'male' : 'female'); toast('Voice: ' + VOICES[P.voice]); return; }
+  if (e.target.closest('#voiceBtn') || e.target.closest('#voiceHdr')) { voiceSheet(); return; }
   const sEl = e.target.closest('#reader .s');
   if (sEl) { playFrom(S.did, +sEl.dataset.s); return; }
   if (!t) return;
@@ -1466,7 +1589,12 @@ async function init() {
   history.replaceState({ v: 'home' }, '');
   await loadData();
   render();
-  if (setupDone()) setTimeout(() => { TTS.start(false).catch(() => { lsSet('vk_setup', '0'); render(); }); }, 800);
+  if (hasSpeech()) { await loadVoices(); }
+  if (lsGet('vk_mig', '') !== '21') {
+    lsSet('vk_mig', '21');
+    if (hasSpeech()) { P.voice = pickDefaultSys(); lsSet('vk_voice', P.voice); setTimeout(() => toast('Vaachak now uses the phone voice, so speech is smooth. Tap the voice button at the top to choose another voice.', 9000), 1500); }
+  }
+  if (setupDone() && !isNative(P.voice)) setTimeout(() => { TTS.start(false).catch(() => { lsSet('vk_setup', '0'); render(); }); }, 800);
   try { if (window.caches) for (const k of await caches.keys()) if (k === 'transformers-cache') await caches.delete(k); } catch (_) {}
   if ('serviceWorker' in navigator) {
     const had = !!navigator.serviceWorker.controller;

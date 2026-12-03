@@ -180,6 +180,10 @@ textarea.field{min-height:11rem;resize:vertical;line-height:1.5}
 .thumbs{display:flex;gap:.5rem;overflow-x:auto;padding:.2rem 0 .8rem}
 .thumbs figure{margin:0;flex:none;text-align:center;font-size:.72rem;color:var(--muted)}
 .thumbs img{height:5.2rem;width:auto;border-radius:.5rem;border:1px solid var(--line);display:block;background:#fff}
+.vrow{display:flex;flex-direction:column;align-items:flex-start;width:100%;text-align:left;padding:.7rem .9rem;margin:0 0 .5rem;border-radius:1rem;border:1.5px solid var(--line);background:var(--surface2);position:relative}
+.vrow small{color:var(--muted);font-size:.78rem;overflow-wrap:anywhere}
+.vrow.sel{border-color:var(--em);box-shadow:0 0 0 2px var(--em)}
+.vrow .chk{position:absolute;right:.8rem;top:.7rem;font-size:.75rem;font-weight:700;color:var(--em)}
 .spin{width:1.1rem;height:1.1rem;border-radius:50%;border:3px solid var(--surface3);border-top-color:var(--em);animation:sp 1s linear infinite;display:inline-block;vertical-align:-.2rem;margin-right:.4rem}
 @keyframes sp{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
@@ -193,7 +197,7 @@ textarea.field{min-height:11rem;resize:vertical;line-height:1.5}
         <h1 class="brand" aria-label="Vaachak, pronounced vaa-chak"><span class="cap">V</span><span class="small">aachak</span></h1>
         <p class="tagline">Listen to your documents</p>
       </div>
-      <button class="icon-btn" id="modeBtn" aria-label="Switch light or dark theme"></button>
+      <div style="display:flex;gap:.1rem"><button class="icon-btn" id="voiceHdr" aria-label="Choose voice"></button><button class="icon-btn" id="modeBtn" aria-label="Switch light or dark theme"></button></div>
     </div>
     <div class="goldline"></div>
   </header>
