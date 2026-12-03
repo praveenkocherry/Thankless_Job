@@ -73,12 +73,16 @@ async function phonemize(text, espeakVoice) {
 }
 
 function trim(a, sr) {
-  const th = 0.004, keep = Math.round(sr * 0.03);
+  // cut the long silence at both ends, keep a short natural lead, and fade the very edges so joins never click
+  const th = 0.004, keep = Math.round(sr * 0.05);
   let s = 0, e = a.length - 1;
   while (s < e && Math.abs(a[s]) < th) s++;
   while (e > s && Math.abs(a[e]) < th) e--;
   s = Math.max(0, s - keep); e = Math.min(a.length, e + keep);
-  return a.subarray(s, e);
+  const o = a.slice(s, e);
+  const f = Math.min(Math.round(sr * 0.012), o.length >> 2);
+  for (let i = 0; i < f; i++) { const g = i / f; o[i] *= g; o[o.length - 1 - i] *= g; }
+  return o;
 }
 
 async function synth(text, v) {
@@ -97,7 +101,7 @@ async function synth(text, v) {
   const res = await session.run(feeds);
   const data = res[Object.keys(res)[0]].data;
   const sr = cfg.audio.sample_rate;
-  const samples = trim(new Float32Array(data), sr).slice();
+  const samples = trim(new Float32Array(data), sr);
   return { samples, sr, ms: { phon: Math.round(t1 - t0), run: Math.round(performance.now() - t1), audio: Math.round(samples.length / sr * 1000) } };
 }
 

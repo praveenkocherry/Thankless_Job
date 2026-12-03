@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -603,6 +603,7 @@ const Player = {
     this.hardStop(false);
     P.plan = plan; P.planKey = key || null;
     P.gen = { d: di, s: si };
+    P.fresh = true;
     P.running = true; P.paused = false; P.genDone = false;
     P.cur = null;
     P.nextStart = 0;
@@ -632,7 +633,7 @@ const Player = {
     P.token++;
     for (const it of P.items) { try { it.src.stop(); } catch (_) {} }
     P.items = []; TTS.clear();
-    P.nextStart = 0; P.gen = { d: ref.d, s: ref.s }; P.genDone = false; P.pumping = false;
+    P.nextStart = 0; P.gen = { d: ref.d, s: ref.s }; P.fresh = true; P.genDone = false; P.pumping = false;
     P.running = true;
     if (P.paused) { P.paused = false; try { await P.ctx.resume(); } catch (_) {} }
     setStatus('Preparing…');
@@ -677,18 +678,18 @@ const Player = {
   }
 };
 
-/* long sentences are spoken in short pieces so the first words start sooner */
-function chunkText(t) {
-  if (t.length <= 100) return [t];
-  const parts = t.split(/(?<=[,;:\u2014])\s+/);
-  const out = [];
-  let cur = '';
-  for (const p of parts) {
-    if (!cur) { cur = p; continue; }
-    if (cur.length < 35 && (cur + ' ' + p).length <= 110) cur += ' ' + p; else { out.push(cur); cur = p; }
+/* Only the very first sentence of a play session may be split, so the first words start sooner.
+   Everything after that is spoken as whole sentences, which keeps the voice smooth. */
+function chunkFirst(t) {
+  if (t.length <= 120) return [t];
+  const mid = t.length / 2;
+  let best = -1, bd = 1e9;
+  for (const m of t.matchAll(/[,;:\u2014]\s/g)) {
+    const i = m.index + 1, d = Math.abs(i - mid);
+    if (i > t.length * 0.3 && i < t.length * 0.75 && d < bd) { bd = d; best = i; }
   }
-  if (cur) out.push(cur);
-  return out.length ? out : [t];
+  if (best < 0) return [t];
+  return [t.slice(0, best).trim(), t.slice(best).trim()];
 }
 
 async function pump() {
@@ -711,7 +712,8 @@ async function pump() {
       const sent = data.sents[ref.s];
       const text = speakable(sent.t);
       if (!/[A-Za-z0-9À-ɏ]/.test(text)) { P.gen = { d: ref.d, s: ref.s + 1 }; continue; }
-      const chunks = chunkText(text);
+      const chunks = P.fresh ? chunkFirst(text) : [text];
+      P.fresh = false;
       for (let ci = 0; ci < chunks.length; ci++) {
         let out;
         try { out = await TTS.gen(chunks[ci], P.voice); }
@@ -737,7 +739,7 @@ function schedule(ref, sent, out, last) {
   const start = Math.max(P.nextStart, now + 0.08);
   src.start(start);
   const end = start + buf.duration;
-  P.nextStart = end + (!last ? 0.1 : sent.para ? 0.5 : 0.18);
+  P.nextStart = end + (!last ? 0.04 : sent.para ? 0.45 : 0.14);
   P.items.push({ ref, start, end, src, sent });
 }
 
