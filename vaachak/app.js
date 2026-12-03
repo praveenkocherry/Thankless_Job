@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '2.0.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -33,7 +33,9 @@ const IC = {
   folder: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
   download: svg('<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>')
 };
-const VOICES = { af_heart: 'Female', am_michael: 'Male' };
+const VOICES = { female: 'Female', male: 'Male' };
+const SETUP_V = '2'; // bump to make everyone download voices again
+const setupDone = () => lsGet('vk_setup', '0') === SETUP_V;
 
 /* ---------------------------------------------------------------- storage */
 const DB = {
@@ -78,7 +80,7 @@ const DB = {
 
 /* ---------------------------------------------------------------- text processing */
 const ABBR = new Set(['mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'st', 'vs', 'etc', 'inc', 'ltd', 'co', 'no', 'fig', 'eg', 'ie', 'approx', 'dept', 'est', 'vol', 'pp', 'al', 'mt', 'gen', 'col', 'lt', 'sgt', 'rev', 'hon']);
-const MAXLEN = 240;
+const MAXLEN = 200;
 
 function cleanText(raw) {
   let t = String(raw).replace(/\r\n?/g, '\n').replace(/­/g, '').replace(/[   ]/g, ' ').replace(/\t/g, ' ').replace(/[ ]{2,}/g, ' ');
@@ -530,7 +532,7 @@ async function docData(id) {
 /* ---------------------------------------------------------------- voice engine client */
 const TTS = {
   w: null, readyP: null, onProgress: null, pend: new Map(), nid: 1, ready: false,
-  start() {
+  start(download) {
     if (this.readyP) return this.readyP;
     this.readyP = new Promise((res, rej) => {
       let w;
@@ -546,7 +548,8 @@ const TTS = {
         else if (m.type === 'cleared') { const p = this.pend.get(m.id); if (p) { this.pend.delete(m.id); p.rej(new Error('cleared')); } }
       };
       w.onerror = () => rej(new Error('The voice engine could not start.'));
-      w.postMessage({ cmd: 'load', voices: Object.keys(VOICES) });
+      if (download) w.postMessage({ cmd: 'load', voices: Object.keys(VOICES), first: P.voice });
+      else w.postMessage({ cmd: 'start', voice: P.voice });
     });
     this.readyP.catch(() => { this.readyP = null; this.ready = false; try { this.w && this.w.terminate(); } catch (_) {} this.w = null; });
     return this.readyP;
@@ -565,9 +568,9 @@ const TTS = {
 const P = {
   ctx: null, dest: null, el: null, token: 0, plan: [], gen: null, items: [], nextStart: 0,
   running: false, paused: false, genDone: false, pumping: false, cur: null, status: '', timer: null,
-  voice: lsGet('vk_voice', 'af_heart'), planKey: null, saveT: null
+  voice: lsGet('vk_voice', 'female'), planKey: null, saveT: null
 };
-if (!VOICES[P.voice]) P.voice = 'af_heart';
+if (!VOICES[P.voice]) P.voice = 'female';
 
 function ensureAudio() {
   if (P.ctx) return;
@@ -592,9 +595,9 @@ function ensureAudio() {
 const Player = {
   async start(plan, di, si, key) {
     if (!TTS.ready) {
-      if (lsGet('vk_setup', '0') !== '1') { toast('First download the voices on the home screen.'); return; }
+      if (!setupDone()) { toast('First download the voices on the home screen.'); return; }
       toast('Starting the voice. Please wait…');
-      try { await TTS.start(); } catch (e) { lsSet('vk_setup', '0'); toast('The voice needs to be downloaded again.'); render(); return; }
+      try { await TTS.start(false); } catch (e) { lsSet('vk_setup', '0'); toast('The voice needs to be downloaded again.'); render(); return; }
     }
     ensureAudio();
     this.hardStop(false);
@@ -674,6 +677,20 @@ const Player = {
   }
 };
 
+/* long sentences are spoken in short pieces so the first words start sooner */
+function chunkText(t) {
+  if (t.length <= 100) return [t];
+  const parts = t.split(/(?<=[,;:\u2014])\s+/);
+  const out = [];
+  let cur = '';
+  for (const p of parts) {
+    if (!cur) { cur = p; continue; }
+    if (cur.length < 35 && (cur + ' ' + p).length <= 110) cur += ' ' + p; else { out.push(cur); cur = p; }
+  }
+  if (cur) out.push(cur);
+  return out.length ? out : [t];
+}
+
 async function pump() {
   if (P.pumping) return;
   P.pumping = true;
@@ -694,21 +711,23 @@ async function pump() {
       const sent = data.sents[ref.s];
       const text = speakable(sent.t);
       if (!/[A-Za-z0-9À-ɏ]/.test(text)) { P.gen = { d: ref.d, s: ref.s + 1 }; continue; }
-      let out;
-      try { out = await TTS.gen(text, P.voice); }
-      catch (e) {
-        if (tk !== P.token || e.message === 'cleared') return;
-        P.gen = { d: ref.d, s: ref.s + 1 };
-        continue;
+      const chunks = chunkText(text);
+      for (let ci = 0; ci < chunks.length; ci++) {
+        let out;
+        try { out = await TTS.gen(chunks[ci], P.voice); }
+        catch (e) {
+          if (tk !== P.token || e.message === 'cleared') return;
+          continue;
+        }
+        if (tk !== P.token) return;
+        schedule(ref, sent, out, ci === chunks.length - 1);
       }
-      if (tk !== P.token) return;
-      schedule(ref, sent, out);
       P.gen = { d: ref.d, s: ref.s + 1 };
     }
   } finally { if (tk === P.token) P.pumping = false; }
 }
 
-function schedule(ref, sent, out) {
+function schedule(ref, sent, out, last) {
   const buf = P.ctx.createBuffer(1, out.samples.length, out.sr || 24000);
   buf.copyToChannel(out.samples, 0);
   const src = P.ctx.createBufferSource();
@@ -718,7 +737,7 @@ function schedule(ref, sent, out) {
   const start = Math.max(P.nextStart, now + 0.08);
   src.start(start);
   const end = start + buf.duration;
-  P.nextStart = end + (sent.para ? 0.5 : 0.16);
+  P.nextStart = end + (!last ? 0.1 : sent.para ? 0.5 : 0.18);
   P.items.push({ ref, start, end, src, sent });
 }
 
@@ -859,7 +878,7 @@ function setMode(m) {
 }
 
 function setupCardHTML() {
-  if (lsGet('vk_setup', '0') === '1') return '';
+  if (setupDone()) return '';
   const st = S.setup;
   if (st.running) {
     return `<div class="card gb" id="setupCard"><b>Downloading voices</b>
@@ -1382,8 +1401,8 @@ async function runSetup() {
       }
       paint();
     };
-    await TTS.start();
-    lsSet('vk_setup', '1');
+    await TTS.start(true);
+    lsSet('vk_setup', SETUP_V);
     st.running = false; TTS.onProgress = null;
     toast('Voices are ready. Vaachak now works offline.', 4500);
     render();
@@ -1405,7 +1424,7 @@ document.addEventListener('click', async e => {
   if (e.target.closest('#pPrevDoc')) { Player.prevDoc(); return; }
   if (e.target.closest('#pNextDoc')) { Player.nextDoc(); return; }
   if (e.target.closest('#pClose')) { Player.stop(); return; }
-  if (e.target.closest('#voiceBtn')) { Player.setVoice(P.voice === 'af_heart' ? 'am_michael' : 'af_heart'); toast('Voice: ' + VOICES[P.voice]); return; }
+  if (e.target.closest('#voiceBtn')) { Player.setVoice(P.voice === 'female' ? 'male' : 'female'); toast('Voice: ' + VOICES[P.voice]); return; }
   const sEl = e.target.closest('#reader .s');
   if (sEl) { playFrom(S.did, +sEl.dataset.s); return; }
   if (!t) return;
@@ -1445,7 +1464,8 @@ async function init() {
   history.replaceState({ v: 'home' }, '');
   await loadData();
   render();
-  if (lsGet('vk_setup', '0') === '1') setTimeout(() => { TTS.start().catch(() => { lsSet('vk_setup', '0'); render(); }); }, 1500);
+  if (setupDone()) setTimeout(() => { TTS.start(false).catch(() => { lsSet('vk_setup', '0'); render(); }); }, 800);
+  try { if (window.caches) for (const k of await caches.keys()) if (k === 'transformers-cache') await caches.delete(k); } catch (_) {}
   if ('serviceWorker' in navigator) {
     const had = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('sw.js').catch(() => {});
