@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.5.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -564,7 +564,7 @@ const TTS = {
     this.readyP = (async () => {
       let err = null;
       if (phDone() || download) {
-        try { await this.phStart(); this.eng = 'ph'; this.ready = true; return; }
+        try { await this.phStart(download); this.eng = 'ph'; this.ready = true; return; }
         catch (e) { err = e; console.warn('Phonon failed', e); try { this.ph && this.ph.dispose(); } catch (_) {} this.ph = null; }
       }
       if (!download && piperDone()) { await this.piperStart(); this.eng = 'pi'; this.ready = true; return; }
@@ -573,11 +573,18 @@ const TTS = {
     this.readyP.catch(() => { this.readyP = null; this.ready = false; this.eng = null; });
     return this.readyP;
   },
-  async phStart() {
+  async phStart(download) {
     const mod = await import('./lib/phonon/index.js');
+    let spec = null;
+    if (!download) { try { spec = JSON.parse(lsGet('vk_phspec', '')); } catch (_) {} }
+    if (!spec) {
+      const hub = await import('./lib/phonon/hub.js');
+      spec = await hub.resolveHubModel(mod.DEFAULT_MODEL);
+      lsSet('vk_phspec', JSON.stringify(spec));
+    }
     const files = new Map();
     const tts = await mod.PhononTTS.load({
-      lang: 'en', quant: 'q8',
+      lang: 'en', quant: 'q8', model: spec,
       onProgress: p => {
         if (!p || !p.total) return;
         files.set(p.file, { l: p.loaded, t: p.total });
@@ -728,11 +735,54 @@ const Prep = {
 };
 try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (_) {}
 
+/* ---------------------------------------------------------------- playback speed (pitch-preserving time stretch) */
+const SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2];
+const fmtSpeed = s => (s === 1 ? '1' : String(s)) + '×';
+function stretch(x, sr, rate) {
+  const n = x.length;
+  if (Math.abs(rate - 1) < 0.01 || n < 64) return x;
+  const win = Math.round(sr * 0.032) & ~1, hs = win >> 1, ha = hs * rate, tol = Math.round(sr * 0.006);
+  const outLen = Math.ceil(n / rate) + win;
+  const out = new Float32Array(outLen), norm = new Float32Array(outLen);
+  const hann = new Float32Array(win);
+  for (let i = 0; i < win; i++) hann[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / win);
+  let prev = 0, pos = 0;
+  for (let k = 0; ; k++) {
+    const nominal = Math.round(k * ha);
+    if (nominal >= n) break;
+    let best = nominal;
+    if (k > 0) {
+      const target = prev + hs;
+      if (target + win <= n) {
+        let bc = -Infinity;
+        for (let d = -tol; d <= tol; d += 2) {
+          const s = nominal + d;
+          if (s < 0 || s + win > n) continue;
+          let c = 0, e = 1e-9;
+          for (let i = 0; i < win; i += 2) { const v = x[s + i]; c += v * x[target + i]; e += v * v; }
+          c /= Math.sqrt(e);
+          if (c > bc) { bc = c; best = s; }
+        }
+      }
+    }
+    for (let i = 0; i < win; i++) {
+      const j = pos + i; if (j >= outLen) break;
+      const v = best + i < n ? x[best + i] : 0;
+      out[j] += v * hann[i]; norm[j] += hann[i];
+    }
+    pos += hs; prev = best;
+  }
+  const len = Math.min(outLen, Math.round(n / rate));
+  const res = new Float32Array(len);
+  for (let i = 0; i < len; i++) res[i] = norm[i] > 1e-3 ? out[i] / norm[i] : 0;
+  return res;
+}
+
 /* ---------------------------------------------------------------- player */
 const P = {
   ctx: null, dest: null, el: null, token: 0, plan: [], gen: null, items: [], nextStart: 0,
   running: false, paused: false, genDone: false, pumping: false, cur: null, status: '', timer: null,
-  planKey: null, saveT: null
+  planKey: null, saveT: null, speed: (() => { const s = parseFloat(lsGet('vk_speed', '1')); return SPEEDS.includes(s) ? s : 1; })()
 };
 
 function ensureAudio() {
@@ -910,8 +960,10 @@ async function pump() {
 }
 
 function schedule(ref, sent, out, last) {
-  const buf = P.ctx.createBuffer(1, out.samples.length, out.sr || 24000);
-  buf.copyToChannel(out.samples, 0);
+  const sr0 = out.sr || 24000;
+  const smp = P.speed === 1 ? out.samples : stretch(out.samples, sr0, P.speed);
+  const buf = P.ctx.createBuffer(1, smp.length, sr0);
+  buf.copyToChannel(smp, 0);
   const src = P.ctx.createBufferSource();
   src.buffer = buf;
   src.connect(P.dest);
@@ -919,7 +971,7 @@ function schedule(ref, sent, out, last) {
   const start = Math.max(P.nextStart, now + 0.08);
   src.start(start);
   const end = start + buf.duration;
-  P.nextStart = end + (!last ? 0.04 : sent.para ? 0.45 : 0.14);
+  P.nextStart = end + (!last ? 0.04 : sent.para ? 0.45 : 0.14) / P.speed;
   P.items.push({ ref, start, end, src, sent });
 }
 
@@ -1230,6 +1282,8 @@ function updatePlayerUI() {
   $('#pPrevDoc').innerHTML = IC.prev; $('#pNextDoc').innerHTML = IC.next;
   $('#pBack').innerHTML = IC.sentBack; $('#pFwd').innerHTML = IC.sentFwd;
   $('#pClose').innerHTML = IC.close;
+  $('#spdBtn').textContent = fmtSpeed(P.speed);
+  $('#spdBtn').setAttribute('aria-label', 'Playback speed ' + fmtSpeed(P.speed) + '. Tap to change.');
   if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = P.paused ? 'paused' : 'playing'; } catch (_) {} }
 }
 
@@ -1609,6 +1663,12 @@ document.addEventListener('click', async e => {
   if (e.target.closest('#pPrevDoc')) { Player.prevDoc(); return; }
   if (e.target.closest('#pNextDoc')) { Player.nextDoc(); return; }
   if (e.target.closest('#pClose')) { Player.stop(); return; }
+  if (e.target.closest('#spdBtn')) {
+    P.speed = SPEEDS[(SPEEDS.indexOf(P.speed) + 1) % SPEEDS.length]; lsSet('vk_speed', String(P.speed));
+    updatePlayerUI(); toast('Speed ' + fmtSpeed(P.speed), 1200);
+    if (P.running) Player.seek(P.cur ? P.cur.ref : P.gen);
+    return;
+  }
   const sEl = e.target.closest('#reader .s');
   if (sEl) { playFrom(S.did, +sEl.dataset.s); return; }
   if (!t) return;
