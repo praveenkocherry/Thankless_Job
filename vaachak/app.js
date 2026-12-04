@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '2.5.0';
+const APP_VERSION = '2.6.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -564,7 +564,7 @@ const TTS = {
     this.readyP = (async () => {
       let err = null;
       if (phDone() || download) {
-        try { await this.phStart(download); this.eng = 'ph'; this.ready = true; return; }
+        try { await this.phStart(download); this.eng = 'ph'; this.ready = true; if (this.w) { try { this.w.terminate(); } catch (_) {} this.w = null; } return; }
         catch (e) { err = e; console.warn('Phonon failed', e); try { this.ph && this.ph.dispose(); } catch (_) {} this.ph = null; }
       }
       if (!download && piperDone()) { await this.piperStart(); this.eng = 'pi'; this.ready = true; return; }
@@ -699,10 +699,18 @@ const Prep = {
     for (const i of idxs) {
       if (this.dropped.has(id)) return;
       if (have.has(akey(id, v, i))) { this.sI++; continue; }
+      while (P.running && !P.paused && P.ctx && P.nextStart - P.ctx.currentTime < 8) await sleep(150);
+      if (await DB.req('audio', 'readonly', t => t.objectStore('audio').count(akey(id, v, i)))) { this.sI++; continue; }
       const text = speakable(data.sents[i].t);
       let out = null, errs = 0;
       for (;;) {
-        try { out = await TTS.gen(text, v); break; }
+        try {
+          const t0 = performance.now();
+          out = await Promise.race([TTS.gen(text, v), new Promise((_, rj) => setTimeout(() => rj(new Error('slow')), 60000))]);
+          this.gs = (this.gs || 0) + (performance.now() - t0) / 1000; this.as = (this.as || 0) + out.samples.length / (out.sr || 22050);
+          lsSet('vk_prepx', (this.as / Math.max(0.001, this.gs)).toFixed(1));
+          break;
+        }
         catch (e) { if (e.message === 'cleared') { await sleep(250); if (this.dropped.has(id)) return; continue; } if (++errs > 2) break; }
       }
       if (this.dropped.has(id)) return;
@@ -922,15 +930,6 @@ async function pump() {
       const text = speakable(sent.t);
       if (!/[A-Za-z0-9À-ɏ]/.test(text)) { P.gen = { d: ref.d, s: ref.s + 1 }; continue; }
       {
-        if (P.ensId !== dd.id) {
-          P.ensId = dd.id;
-          if (!Prep.has(await DB.get('docs', dd.id) || {})) {
-            P.waitPrep = true; setStatus('Preparing audio…');
-            await Prep.ensure(dd.id, engId());
-            P.waitPrep = false;
-            if (tk !== P.token) return;
-          }
-        }
         const rec = await DB.get('audio', akey(dd.id, engId(), ref.s));
         if (tk !== P.token) return;
         if (rec && rec.t === text) {
@@ -950,8 +949,7 @@ async function pump() {
           continue;
         }
         if (tk !== P.token) return;
-        if (out.ms) {
-        }
+        if (chunks.length === 1 && out.samples) DB.put('audio', { id: akey(dd.id, engId(), ref.s), pcm: f2i(out.samples), sr: out.sr || 22050, t: text }).catch(() => {});
         schedule(ref, sent, out, ci === chunks.length - 1);
       }
       P.gen = { d: ref.d, s: ref.s + 1 };
@@ -1126,6 +1124,23 @@ function setupCardHTML() {
     <button class="btn gold block" data-act="setup">${IC.download} Download voice</button></div>`;
 }
 
+function verText() {
+  const eng = TTS.eng === 'ph' ? 'fast voice' : TTS.eng === 'pi' ? 'standard voice' : (phDone() ? 'fast voice' : 'no voice yet');
+  const x = lsGet('vk_prepx', '');
+  return `Vaachak (VAA-CHAK) v${APP_VERSION} · ${eng}${x ? ' · ' + x + '× real time' : ''}`;
+}
+function updateVer() { const e = document.getElementById('verLine'); if (e) e.textContent = verText(); }
+
+async function flushOld() {
+  if (!phDone()) return;
+  try {
+    for (const d of await DB.all('docs')) {
+      await DB.req('audio', 'readwrite', t => t.objectStore('audio').delete(IDBKeyRange.bound(d.id + ':female:', d.id + ':female:\uffff')));
+      if (d.aud && d.aud.female) { delete d.aud.female; await DB.put('docs', d); }
+    }
+  } catch (_) {}
+}
+
 function homeHTML() {
   let h = '';
   if (!isStandalone()) {
@@ -1145,7 +1160,7 @@ function homeHTML() {
         <button class="mini" data-act="delc" data-cid="${c.id}" aria-label="Delete ${esc(c.name)}">${IC.trash}</button></div>`;
     }
   }
-  h += `<div class="ver">Vaachak (VAA-CHAK) v${APP_VERSION}</div>`;
+  h += `<div class="ver" id="verLine">${verText()}</div>`;
   return h;
 }
 
@@ -1638,7 +1653,8 @@ async function runSetup() {
       }
       paint();
     };
-    if (TTS.eng !== 'ph') { TTS.readyP = null; TTS.ready = false; try { TTS.ph && TTS.ph.dispose(); } catch (_) {} }
+    try { if (TTS.readyP) await TTS.readyP; } catch (_) {}
+    if (TTS.eng !== 'ph') { TTS.readyP = null; TTS.ready = false; TTS.eng = null; try { TTS.ph && TTS.ph.dispose(); } catch (_) {} }
     await TTS.start(true);
     lsSet('vk_ph', '1');
     st.running = false; TTS.onProgress = null;
@@ -1708,7 +1724,13 @@ async function init() {
   history.replaceState({ v: 'home' }, '');
   await loadData();
   render();
-  if (setupDone()) setTimeout(() => { TTS.start(false).then(() => { if (S.view === 'container') Prep.enqueueMissing(S.docs); }).catch(() => { toast('The voice could not start.'); }); }, 800);
+  await flushOld();
+  if (S.view === 'container') await loadData();
+  if (!phDone() && navigator.onLine !== false) {
+    const cn = navigator.connection;
+    if (!(cn && (cn.saveData || cn.type === 'cellular'))) setTimeout(() => { if (!S.setup.running && !phDone()) { toast('Downloading the faster voice in the background.', 4000); runSetup(); } }, 2500);
+  }
+  if (setupDone()) setTimeout(() => { TTS.start(false).then(() => { updateVer(); if (S.view === 'container') Prep.enqueueMissing(S.docs); }).catch(() => { toast('The voice could not start.'); }); }, 800);
   try { if (window.caches) for (const k of await caches.keys()) if (k === 'transformers-cache') await caches.delete(k); } catch (_) {}
   if ('serviceWorker' in navigator) {
     const had = !!navigator.serviceWorker.controller;

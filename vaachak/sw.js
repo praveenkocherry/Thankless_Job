@@ -1,6 +1,6 @@
 /* Vaachak service worker: offline app shell + cached libraries.
    Also adds cross-origin isolation headers so the voice engine can use several CPU threads. */
-const VERSION = '2.5.0';
+const VERSION = '2.6.0';
 const SHELL = 'vaachak-shell-' + VERSION;
 const LIB = 'vaachak-lib-v2'; // bump only when files inside lib/, voices/ or fonts/ change
 const SHELL_FILES = ['./', './index.html', './app.js', './tts-worker.js', './manifest.webmanifest',
