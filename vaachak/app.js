@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '2.6.0';
+const APP_VERSION = '2.7.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -12,6 +12,7 @@ const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString
 const svg = (d, fill) => `<svg viewBox="0 0 24 24" ${fill ? 'class="fill"' : ''} aria-hidden="true">${d}</svg>`;
 const IC = {
   play: svg('<path d="M8 5.5v13l11-6.5z"/>', 1),
+  restart: svg('<path d="M4 12a8 8 0 1 0 2.5-5.8"/><path d="M4 4v5h5"/>'),
   pause: svg('<rect x="6.5" y="5" width="4" height="14" rx="1"/><rect x="13.5" y="5" width="4" height="14" rx="1"/>', 1),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
   pencil: svg('<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>'),
@@ -1156,6 +1157,7 @@ function homeHTML() {
       h += `<div class="card gb cont" data-cid="${c.id}">
         <button class="main" data-act="open" data-cid="${c.id}" aria-label="Open ${esc(c.name)}"><div class="name">${esc(c.name)}</div><div class="meta">${n} ${n === 1 ? 'document' : 'documents'}</div></button>
         <button class="play-c ${on ? 'on' : ''}" data-act="playc" data-cid="${c.id}" aria-label="${on ? 'Pause' : 'Play all in'} ${esc(c.name)}">${on ? IC.pause : IC.play}</button>
+        ${c.last ? `<button class="mini" data-act="restartc" data-cid="${c.id}" aria-label="Start ${esc(c.name)} over from the first document">${IC.restart}</button>` : ''}
         <button class="mini" data-act="renc" data-cid="${c.id}" aria-label="Rename ${esc(c.name)}">${IC.pencil}</button>
         <button class="mini" data-act="delc" data-cid="${c.id}" aria-label="Delete ${esc(c.name)}">${IC.trash}</button></div>`;
     }
@@ -1175,6 +1177,7 @@ function docRowHTML(d) {
     <span class="grip" aria-hidden="true">${IC.grip}</span>
     <button class="info" data-act="opend" data-did="${d.id}" aria-label="Open ${esc(d.name)}"><div class="dname">${esc(d.name)}</div><div class="dmeta">${meta}${pct ? ' · ' + pct + '% read' : ''}</div>${pct ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ''}</button>
     ${ring}<button class="play-c ${on ? 'on' : ''}" data-act="playd" data-did="${d.id}" aria-label="${on ? 'Pause' : 'Play'} ${esc(d.name)}">${on ? IC.pause : IC.play}</button>
+    ${pct ? `<button class="mini" data-act="restartd" data-did="${d.id}" aria-label="Start ${esc(d.name)} from the beginning">${IC.restart}</button>` : ''}
     <button class="mini" data-act="rend" data-did="${d.id}" aria-label="Rename ${esc(d.name)}">${IC.pencil}</button>
     <button class="mini" data-act="deld" data-did="${d.id}" aria-label="Delete ${esc(d.name)}">${IC.trash}</button></div>`;
 }
@@ -1186,6 +1189,7 @@ function containerHTML() {
   let h = `<div class="backrow"><button class="icon-btn" data-act="home" aria-label="Back to containers">${IC.back}</button><div class="ttl">${esc(c.name)}</div>
     <button class="icon-btn" data-act="renc" data-cid="${c.id}" aria-label="Rename container">${IC.pencil}</button></div>
     <button class="btn gold block" data-act="playc" data-cid="${c.id}" ${S.docs.length ? '' : 'disabled'}>${on ? IC.pause + ' Pause' : IC.play + (c.last ? ' Continue playing all' : ' Play all')}</button>
+    ${S.docs.length ? `<button class="btn block" data-act="restartc" data-cid="${c.id}">${IC.restart} Start over from the first document</button>` : ''}
     <div class="addgrid">
       <button class="tile gb" data-act="addfiles">${IC.file}Files</button>
       <button class="tile gb" data-act="addtext">${IC.text}Type text</button>
@@ -1211,6 +1215,7 @@ async function docViewHTML() {
     <button class="icon-btn" data-act="rend" data-did="${m.id}" aria-label="Rename">${IC.pencil}</button>
     <button class="icon-btn" data-act="deld" data-did="${m.id}" data-back="1" aria-label="Delete">${IC.trash}</button></div>
     <button class="btn gold block" data-act="playd" data-did="${m.id}">${on ? IC.pause + ' Pause' : IC.play + (m.pos > 0 && m.pos < m.sent - 1 ? ' Continue' : ' Play')}</button>
+    ${m.pos > 0 ? `<button class="btn block" data-act="restartd" data-did="${m.id}">${IC.restart} Start from the beginning</button>` : ''}
     <p class="hint">Tap any sentence to start reading from there.</p><div class="reader" id="reader">`;
   let idx = 0, curPage = -1, open = false;
   const sents = data.sents;
@@ -1378,6 +1383,25 @@ async function playDoc(did) {
   const m = await DB.get('docs', did); if (!m) return;
   const plan = await planFor([m]);
   await Player.start(plan, 0, plan[0].start, 'd:' + did);
+}
+async function restartDoc(did) {
+  if (P.running) Player.stop();
+  const m = await DB.get('docs', did); if (!m) return;
+  m.pos = 0; await DB.put('docs', m);
+  await loadData(); render();
+  const plan = await planFor([m]);
+  await Player.start(plan, 0, 0, 'd:' + did);
+}
+async function restartContainer(cid) {
+  if (P.running) Player.stop();
+  const docs = (await DB.byCid(cid)).sort((a, b) => a.order - b.order);
+  if (!docs.length) return;
+  for (const d of docs) { d.pos = 0; await DB.put('docs', d); }
+  const c = S.containers.find(x => x.id === cid);
+  if (c) { c.last = null; await DB.put('containers', c); }
+  await loadData(); render();
+  const plan = await planFor(docs);
+  await Player.start(plan, 0, 0, 'c:' + cid);
 }
 async function playFrom(did, s) {
   const m = await DB.get('docs', did); if (!m) return;
@@ -1702,6 +1726,8 @@ document.addEventListener('click', async e => {
   else if (a === 'delc') deleteContainer(t.dataset.cid);
   else if (a === 'opend') go('doc', { did: t.dataset.did });
   else if (a === 'playd') playDoc(t.dataset.did);
+  else if (a === 'restartd') restartDoc(t.dataset.did);
+  else if (a === 'restartc') restartContainer(t.dataset.cid);
   else if (a === 'rend') renameDoc(t.dataset.did);
   else if (a === 'deld') deleteDoc(t.dataset.did, !!t.dataset.back);
   else if (a === 'addfiles') addFilesFlow();
