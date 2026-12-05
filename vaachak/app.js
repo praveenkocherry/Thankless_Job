@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '3.1.0';
+const APP_VERSION = '3.1.1';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -910,7 +910,7 @@ function contSeekRow(cid) {
 
 function homeHTML() {
   let h = '';
-  if (!isStandalone()) {
+  if (!isStandalone() && !NATIVE()) {
     h += `<div class="card gb install"><div class="t"><b>Install Vaachak</b>Add it to your phone like an app.</div><button class="btn primary" data-act="install">Install</button></div>`;
   }
   h += setupCardHTML();

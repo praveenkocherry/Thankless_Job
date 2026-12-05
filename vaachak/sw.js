@@ -1,5 +1,5 @@
 /* Vaachak service worker: offline app shell + cached libraries. */
-const VERSION = '3.1.0';
+const VERSION = '3.1.1';
 const SHELL = 'vaachak-shell-' + VERSION;
 const LIB = 'vaachak-lib-v2'; // bump only when files inside lib/ or fonts/ change
 const SHELL_FILES = ['./', './index.html', './app.js', './manifest.webmanifest',
