@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '3.0.0';
+const APP_VERSION = '3.1.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -541,7 +541,21 @@ const P = {
   pumping: false, cur: null, status: '', planKey: null, saveT: null, voiceObj: null, lastSpeak: 0,
   speed: (() => { const s = parseFloat(lsGet('vk_speed', '1')); return SPEEDS.includes(s) ? s : 1; })()
 };
-const hasSpeech = () => 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
+const NATIVE = () => !!(window.AndroidTTS && window.AndroidTTS.available && window.AndroidTTS.available());
+const hasSpeech = () => NATIVE() || ('speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined');
+/* Inside the Vaachak Android app the phone's voice runs in a background service, so reading continues with the screen locked. */
+const NU = {};
+let nuId = 0;
+window.__vkTts = (id, ev) => {
+  const u = NU[id]; if (!u) return;
+  if (ev === 'start') u.onstart && u.onstart();
+  else { delete NU[id]; if (ev === 'end') u.onend && u.onend(); else u.onerror && u.onerror({ error: 'failed' }); }
+};
+function cancelSpeech() {
+  if (NATIVE()) { for (const k in NU) delete NU[k]; try { AndroidTTS.stop(); } catch (_) {} return; }
+  try { speechSynthesis.cancel(); } catch (_) {}
+}
+const QMAX = () => (NATIVE() ? 8 : 3);
 
 /* A silent looping sound keeps the phone treating Vaachak as a media player, so the lock screen shows controls. */
 function silentWav() {
@@ -553,7 +567,7 @@ function silentWav() {
   return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
 }
 function ensureAudio() {
-  if (P.el) return;
+  if (P.el || NATIVE()) return;
   P.el = new Audio(silentWav());
   P.el.loop = true; P.el.volume = 0.01;
   P.el.setAttribute('playsinline', '');
@@ -570,14 +584,14 @@ function ensureAudio() {
 
 /* The voice is the phone's own default voice (Google Text-to-speech). There is no voice list in the app. */
 function pickVoice() {
-  if (!hasSpeech()) return null;
+  if (!hasSpeech() || NATIVE()) return null;
   const vs = speechSynthesis.getVoices() || [];
   const en = vs.filter(v => /^en([-_]|$)/i.test(v.lang));
   P.voiceObj = en.find(v => v.default) || en.find(v => /en[-_]US/i.test(v.lang) && v.localService) || en.find(v => /en[-_]US/i.test(v.lang)) || en[0] || null;
   return P.voiceObj;
 }
 function loadVoices() {
-  if (!hasSpeech()) return Promise.resolve();
+  if (!hasSpeech() || NATIVE()) return Promise.resolve();
   return new Promise(res => {
     if ((speechSynthesis.getVoices() || []).length) { pickVoice(); return res(); }
     const done = () => { pickVoice(); res(); };
@@ -595,24 +609,26 @@ const Player = {
     P.plan = plan; P.planKey = key || null;
     P.gen = { d: di, s: si };
     P.running = true; P.paused = false; P.genDone = false; P.cur = null;
-    try { P.el.play(); } catch (_) {}
+    try { P.el && P.el.play(); } catch (_) {}
+    if (NATIVE()) { try { AndroidTTS.begin(); } catch (_) {} }
     setStatus('Starting…');
     updatePlayerUI();
     pump();
   },
   hardStop(hide) {
     P.token++; P.pumping = false; P.nq = 0; P.nu = [];
-    try { speechSynthesis.cancel(); } catch (_) {}
+    cancelSpeech();
     if (hide) {
       P.running = false; P.paused = false; P.cur = null; P.planKey = null;
       if (P.el) P.el.pause();
+      if (NATIVE()) { try { AndroidTTS.end(); } catch (_) {} }
       if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';
     }
   },
   stop() { savePosNow(); this.hardStop(true); updatePlayerUI(); markNow(); refreshRows(); },
   seek(ref) {
     P.token++; P.pumping = false; P.nq = 0; P.nu = [];
-    try { speechSynthesis.cancel(); } catch (_) {}
+    cancelSpeech();
     P.gen = { d: ref.d, s: ref.s }; P.genDone = false; P.running = true; P.paused = false;
     try { P.el && P.el.play(); } catch (_) {}
     setStatus('Starting…');
@@ -626,7 +642,7 @@ const Player = {
     if (!want && !P.paused) {
       P.paused = true; savePosNow();
       P.token++; P.pumping = false; P.nq = 0; P.nu = [];
-      try { speechSynthesis.cancel(); } catch (_) {}
+      cancelSpeech();
       try { P.el && P.el.pause(); } catch (_) {}
     }
     updatePlayerUI(); refreshRows();
@@ -664,7 +680,7 @@ async function pump() {
   const tk = P.token;
   try {
     while (tk === P.token && P.running && !P.paused) {
-      if (P.nq >= 3) { await sleep(120); continue; }
+      if (P.nq >= QMAX()) { await sleep(120); continue; }
       const ref = P.gen;
       const dd = P.plan[ref.d];
       if (!dd) { P.genDone = true; break; }
@@ -685,9 +701,9 @@ async function pump() {
 }
 
 function speak(text, ref, sent, tk) {
-  const u = new SpeechSynthesisUtterance(text);
-  if (P.voiceObj) { u.voice = P.voiceObj; u.lang = P.voiceObj.lang; } else u.lang = 'en-US';
-  u.rate = P.speed;
+  const nat = NATIVE();
+  const u = nat ? {} : new SpeechSynthesisUtterance(text);
+  if (!nat) { if (P.voiceObj) { u.voice = P.voiceObj; u.lang = P.voiceObj.lang; } else u.lang = 'en-US'; u.rate = P.speed; }
   P.nq++; P.nu.push(u); P.lastSpeak = Date.now();
   let counted = true;
   const drop = () => { if (counted) { counted = false; if (tk === P.token) P.nq--; } P.nu = P.nu.filter(x => x !== u); };
@@ -703,13 +719,13 @@ function speak(text, ref, sent, tk) {
     if (tk !== P.token || (e && (e.error === 'canceled' || e.error === 'interrupted'))) return;
     if (P.genDone && P.nq <= 0) finishPlan(); else if (!P.pumping) pump();
   };
-  try { speechSynthesis.speak(u); } catch (_) { drop(); }
+  try { if (nat) { const id = 'u' + (++nuId); NU[id] = u; AndroidTTS.speak(id, text, P.speed); } else speechSynthesis.speak(u); } catch (_) { drop(); }
 }
 
 /* If the phone's voice stalls (for example after the screen was off), start again from the current sentence. */
 function selfHeal() {
   if (!P.running || P.paused || P.pumping) return;
-  let speaking = false; try { speaking = speechSynthesis.speaking || speechSynthesis.pending; } catch (_) {}
+  let speaking = false; try { speaking = NATIVE() ? AndroidTTS.isSpeaking() : (speechSynthesis.speaking || speechSynthesis.pending); } catch (_) {}
   if (!speaking && !P.genDone && Date.now() - P.lastSpeak > 8000) Player.seek(P.cur ? P.cur.ref : P.gen);
 }
 setInterval(selfHeal, 3000);
@@ -853,7 +869,7 @@ function setupCardHTML() {
 }
 
 function verText() {
-  const v = P.voiceObj ? ' · voice ' + P.voiceObj.lang : (hasSpeech() ? '' : ' · no voice on this browser');
+  const v = NATIVE() ? ' · Android app' : P.voiceObj ? ' · voice ' + P.voiceObj.lang : (hasSpeech() ? '' : ' · no voice on this browser');
   return `Vaachak (VAA-CHAK) v${APP_VERSION}${v}`;
 }
 function updateVer() { const e = document.getElementById('verLine'); if (e) e.textContent = verText(); }
