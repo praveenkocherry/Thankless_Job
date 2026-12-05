@@ -91,7 +91,7 @@ h2{font-size:1.15rem;margin:.2rem 0 .6rem}
 
 /* cards */
 .card{border-radius:1.15rem;padding:.9rem;margin:0 0 .75rem;box-shadow:var(--shadow);position:relative}
-.cont{display:flex;align-items:center;gap:.3rem;padding:.55rem .55rem .55rem .95rem}
+.cont{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem;padding:.55rem .55rem .55rem .95rem}
 .cont .main{flex:1;text-align:left;min-width:0;padding:.35rem 0}
 .cont .name{font-weight:700;font-size:1.08rem;overflow-wrap:anywhere}
 .cont .meta{font-size:.84rem;color:var(--muted)}
@@ -117,14 +117,13 @@ h2{font-size:1.15rem;margin:.2rem 0 .6rem}
 .tile svg{width:1.6rem;height:1.6rem;color:var(--em)}
 .tile:active{filter:brightness(.93)}
 
-.doc{display:flex;align-items:center;gap:.25rem;padding:.5rem .4rem .5rem .3rem;border-radius:1.05rem;margin:0 0 .6rem;touch-action:pan-y;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;transition:box-shadow .15s,transform .05s}
+.doc{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem;padding:.5rem .4rem .5rem .3rem;border-radius:1.05rem;margin:0 0 .6rem;touch-action:pan-y;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;transition:box-shadow .15s,transform .05s}
 .doc .grip{width:1.5rem;color:var(--muted);display:grid;place-items:center;flex:none;opacity:.7}
 .doc .grip svg{width:1.1rem;height:1.1rem}
 .doc .info{flex:1;min-width:0;text-align:left;padding:.2rem .1rem}
+.doc .dseek{padding:0 .5rem 0 1.6rem}
 .doc .dname{font-weight:700;overflow-wrap:anywhere;line-height:1.25}
 .doc .dmeta{font-size:.8rem;color:var(--muted)}
-.bar{height:.3rem;border-radius:.3rem;background:var(--surface3);margin-top:.35rem;overflow:hidden}
-.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--em),var(--gold2));border-radius:.3rem}
 .doc.playing{box-shadow:0 0 0 2px var(--gold2)}
 .doc.dragging{z-index:15;position:relative;box-shadow:0 14px 34px rgba(0,0,0,.28);outline:2px solid var(--em);transition:none}
 .doc .play-c{width:3.45rem;height:3.45rem}
@@ -180,13 +179,20 @@ textarea.field{min-height:11rem;resize:vertical;line-height:1.5}
 .thumbs{display:flex;gap:.5rem;overflow-x:auto;padding:.2rem 0 .8rem}
 .thumbs figure{margin:0;flex:none;text-align:center;font-size:.72rem;color:var(--muted)}
 .thumbs img{height:5.2rem;width:auto;border-radius:.5rem;border:1px solid var(--line);display:block;background:#fff}
-.ringw{display:flex;flex-direction:column;align-items:center;gap:.1rem;margin-right:.35rem;flex:none}
-.ringw small{font-size:.6rem;font-weight:700;color:var(--muted);letter-spacing:.02em;line-height:1}
-.ring{--p:0;width:2.1rem;height:2.1rem;border-radius:50%;display:grid;place-items:center;background:conic-gradient(var(--em) calc(var(--p)*1%),var(--surface3) 0);position:relative}
-.ring::before{content:"";position:absolute;inset:.22rem;border-radius:50%;background:var(--surface)}
-.ring b{position:relative;font-size:.58rem;font-weight:800;color:var(--text)}
-.ring.wait{opacity:.7}
 .spin{width:1.1rem;height:1.1rem;border-radius:50%;border:3px solid var(--surface3);border-top-color:var(--em);animation:sp 1s linear infinite;display:inline-block;vertical-align:-.2rem;margin-right:.4rem}
+/* movable reading-position sliders */
+.seek{-webkit-appearance:none;appearance:none;display:block;width:100%;height:2.3rem;margin:0;background:transparent;touch-action:none;--v:0%;cursor:pointer}
+.seek::-webkit-slider-runnable-track{height:.55rem;border-radius:.55rem;background:linear-gradient(90deg,var(--em) var(--v),var(--surface3) var(--v))}
+.seek::-moz-range-track{height:.55rem;border-radius:.55rem;background:var(--surface3)}
+.seek::-moz-range-progress{height:.55rem;border-radius:.55rem;background:var(--em)}
+.seek::-webkit-slider-thumb{-webkit-appearance:none;width:1.65rem;height:1.65rem;margin-top:-.55rem;border-radius:50%;background:var(--surface);border:3px solid var(--gold2);box-shadow:0 0 0 2px var(--bd),0 1px 4px rgba(0,0,0,.35)}
+.seek::-moz-range-thumb{width:1.3rem;height:1.3rem;border-radius:50%;background:var(--surface);border:3px solid var(--gold2);box-shadow:0 0 0 2px var(--bd)}
+.seekrow{flex:1 0 100%;display:flex;align-items:center;gap:.6rem;padding:0 .2rem 0 0}
+.seekrow .seek{flex:1}
+.seeklbl{flex:none;font-size:.8rem;font-weight:700;color:var(--muted);min-width:5.2rem;text-align:right}
+#contSeekWrap{margin:.2rem 0 .5rem}
+/* smooth pinch zoom: the shine animation rests while zooming */
+.zoom *,.zoom *::before,.zoom *::after{animation-play-state:paused!important;transition:none!important}
 @keyframes sp{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>

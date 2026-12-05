@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '2.7.0';
+const APP_VERSION = '3.0.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -34,24 +34,21 @@ const IC = {
   folder: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
   download: svg('<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>')
 };
-const phDone = () => lsGet('vk_ph', '0') === '1';
-const piperDone = () => lsGet('vk_setup', '0') === '2';
-const setupDone = () => phDone() || piperDone();
-const engId = () => (TTS.eng ? (TTS.eng === 'ph' ? 'ph' : 'female') : (phDone() ? 'ph' : 'female'));
+const toolsDone = () => lsGet('vk_tools', '0') === '1' || lsGet('vk_setup', '0') === '2' || lsGet('vk_ph', '0') === '1';
 
 /* ---------------------------------------------------------------- storage */
 const DB = {
   db: null,
   open() {
     return new Promise((res, rej) => {
-      const r = indexedDB.open('vaachak', 2);
+      const r = indexedDB.open('vaachak', 3);
       r.onupgradeneeded = () => {
         const d = r.result;
         if (!d.objectStoreNames.contains('containers')) d.createObjectStore('containers', { keyPath: 'id' });
         if (!d.objectStoreNames.contains('docs')) d.createObjectStore('docs', { keyPath: 'id' }).createIndex('cid', 'cid');
         if (!d.objectStoreNames.contains('texts')) d.createObjectStore('texts', { keyPath: 'id' });
         if (!d.objectStoreNames.contains('imgs')) d.createObjectStore('imgs', { keyPath: 'id' });
-        if (!d.objectStoreNames.contains('audio')) d.createObjectStore('audio', { keyPath: 'id' });
+        if (d.objectStoreNames.contains('audio')) d.deleteObjectStore('audio');
       };
       r.onsuccess = () => { this.db = r.result; res(); };
       r.onerror = () => rej(r.error);
@@ -73,9 +70,7 @@ const DB = {
   byCid: cid => DB.req('docs', 'readonly', t => t.objectStore('docs').index('cid').getAll(cid)),
   imgsOf: id => DB.req('imgs', 'readonly', t => t.objectStore('imgs').getAll(IDBKeyRange.bound(id + ':', id + ':￿'))),
   async delDoc(id) {
-    try { Prep.drop(id); } catch (_) {}
-    await DB.req(['docs', 'texts', 'imgs', 'audio'], 'readwrite', t => {
-      t.objectStore('audio').delete(IDBKeyRange.bound(id + ':', id + ':\uffff'));
+    await DB.req(['docs', 'texts', 'imgs'], 'readwrite', t => {
       t.objectStore('docs').delete(id);
       t.objectStore('texts').delete(id);
       t.objectStore('imgs').delete(IDBKeyRange.bound(id + ':', id + ':￿'));
@@ -519,7 +514,6 @@ async function saveDoc(cid, name, kind, rawPages, imgs) {
   for (let i = 0; i < imgs.length; i++) if (imgs[i]) await DB.put('imgs', { id: id + ':' + i, blob: imgs[i] });
   await DB.put('docs', meta);
   SC.delete(id);
-  setTimeout(() => Prep.enqueue([id]), 0);
   return meta;
 }
 
@@ -535,276 +529,36 @@ async function docData(id) {
   return d;
 }
 
-/* ---------------------------------------------------------------- voice engine client */
-const PH_VOICE = { name: 'Hadley', url: 'https://huggingface.co/gradium/phonon-voices/resolve/main/voices/bXwrkHhURL1VFJdG.safetensors' };
-async function phVoiceBytes() {
-  const c = await caches.open('vaachak-ph');
-  let r = await c.match(PH_VOICE.url);
-  if (!r) {
-    const f = await fetch(PH_VOICE.url);
-    if (!f.ok) throw new Error('The voice file could not be downloaded.');
-    await c.put(PH_VOICE.url, f.clone());
-    r = f;
-  }
-  return new Uint8Array(await r.arrayBuffer());
-}
-function trimPcm(x, sr) {
-  let a = 0, b = x.length - 1;
-  while (a < b && Math.abs(x[a]) < 0.01) a++;
-  while (b > a && Math.abs(x[b]) < 0.01) b--;
-  const pad = Math.round(sr * 0.04);
-  a = Math.max(0, a - pad); b = Math.min(x.length - 1, b + pad);
-  const o = x.slice(a, b + 1), f = Math.round(sr * 0.012);
-  for (let i = 0; i < f && i < o.length; i++) { const g = i / f; o[i] *= g; o[o.length - 1 - i] *= g; }
-  return o;
-}
-const TTS = {
-  w: null, ph: null, eng: null, readyP: null, onProgress: null, pend: new Map(), aborts: new Set(), nid: 1, ready: false,
-  start(download) {
-    if (this.readyP) return this.readyP;
-    this.readyP = (async () => {
-      let err = null;
-      if (phDone() || download) {
-        try { await this.phStart(download); this.eng = 'ph'; this.ready = true; if (this.w) { try { this.w.terminate(); } catch (_) {} this.w = null; } return; }
-        catch (e) { err = e; console.warn('Phonon failed', e); try { this.ph && this.ph.dispose(); } catch (_) {} this.ph = null; }
-      }
-      if (!download && piperDone()) { await this.piperStart(); this.eng = 'pi'; this.ready = true; return; }
-      throw err || new Error('The voice is not downloaded yet.');
-    })();
-    this.readyP.catch(() => { this.readyP = null; this.ready = false; this.eng = null; });
-    return this.readyP;
-  },
-  async phStart(download) {
-    const mod = await import('./lib/phonon/index.js');
-    let spec = null;
-    if (!download) { try { spec = JSON.parse(lsGet('vk_phspec', '')); } catch (_) {} }
-    if (!spec) {
-      const hub = await import('./lib/phonon/hub.js');
-      spec = await hub.resolveHubModel(mod.DEFAULT_MODEL);
-      lsSet('vk_phspec', JSON.stringify(spec));
-    }
-    const files = new Map();
-    const tts = await mod.PhononTTS.load({
-      lang: 'en', quant: 'q8', model: spec,
-      onProgress: p => {
-        if (!p || !p.total) return;
-        files.set(p.file, { l: p.loaded, t: p.total });
-        let L = 0, T = 0; files.forEach(f => { L += f.l; T += f.t; });
-        this.onProgress && this.onProgress({ loaded: L, total: T });
-      }
-    });
-    this.ph = tts;
-    await tts.addVoice(PH_VOICE.name, await phVoiceBytes());
-    await tts.synth('Ready.', { voice: PH_VOICE.name });
-  },
-  piperStart() {
-    return new Promise((res, rej) => {
-      let w;
-      try { w = this.w = new Worker('tts-worker.js', { type: 'module' }); } catch (e) { rej(e); return; }
-      w.onmessage = e => {
-        const m = e.data;
-        if (m.type === 'ready') res();
-        else if (m.type === 'error') rej(new Error(m.error));
-        else if (m.type === 'audio') { const p = this.pend.get(m.id); if (p) { this.pend.delete(m.id); p.res(m); } }
-        else if (m.type === 'audioError') { const p = this.pend.get(m.id); if (p) { this.pend.delete(m.id); p.rej(new Error(m.error)); } }
-        else if (m.type === 'cleared') { const p = this.pend.get(m.id); if (p) { this.pend.delete(m.id); p.rej(new Error('cleared')); } }
-      };
-      w.onerror = () => rej(new Error('The voice engine could not start.'));
-      w.postMessage({ cmd: 'start', voice: 'female' });
-    });
-  },
-  async gen(text) {
-    if (this.eng === 'ph') {
-      const ac = new AbortController(); this.aborts.add(ac);
-      try {
-        const t0 = performance.now();
-        const pcm = await this.ph.synth(text, { voice: PH_VOICE.name, signal: ac.signal });
-        if (ac.signal.aborted) throw new Error('cleared');
-        const ms = performance.now() - t0;
-        return { samples: trimPcm(pcm, 24000), sr: 24000, ms: { phon: 0, run: ms, audio: pcm.length / 24 } };
-      } finally { this.aborts.delete(ac); }
-    }
-    return new Promise((res, rej) => {
-      const id = this.nid++;
-      this.pend.set(id, { res, rej });
-      this.w.postMessage({ cmd: 'gen', id, text, voice: 'female' });
-    });
-  },
-  clear() {
-    this.aborts.forEach(a => { try { a.abort(); } catch (_) {} });
-    if (this.w) this.w.postMessage({ cmd: 'clear' });
-  }
-};
-
-/* ---------------------------------------------------------------- audio preparation (pre-rendered speech) */
-const f2i = f => { const o = new Int16Array(f.length); for (let i = 0; i < f.length; i++) { const s = Math.max(-1, Math.min(1, f[i])); o[i] = s < 0 ? s * 32768 : s * 32767; } return o; };
-const i2f = a => { const o = new Float32Array(a.length); for (let i = 0; i < a.length; i++) o[i] = a[i] / 32768; return o; };
 const hasLetters = t => /[A-Za-z0-9\u00c0-\u024f]/.test(t);
-const akey = (id, v, i) => id + ':' + v + ':' + i;
-const Prep = {
-  q: [], busy: false, cur: null, total: 0, done: 0, sI: 0, sN: 0, name: '', waits: new Map(), dropped: new Set(),
-  want: () => engId(),
-  has(d) { return !!(d.aud && d.aud[engId()]); },
-  pending(id) { return this.cur === id || this.q.includes(id); },
-  enqueue(ids, front) {
-    if (!setupDone()) return;
-    for (const id of ids) {
-      this.dropped.delete(id);
-      if (this.cur === id) continue;
-      if (this.q.includes(id)) { if (front) { this.q = this.q.filter(x => x !== id); this.q.unshift(id); } continue; }
-      front ? this.q.unshift(id) : this.q.push(id); this.total++;
-    }
-    this.run();
-  },
-  enqueueMissing(docs) { const ids = docs.filter(d => !this.has(d)).map(d => d.id); if (ids.length) this.enqueue(ids); },
-  drop(id) {
-    this.dropped.add(id); this.q = this.q.filter(x => x !== id);
-    const w = this.waits.get(id); if (w) { this.waits.delete(id); w.forEach(f => f()); }
-  },
-  async ensure(id, v) {
-    const m = await DB.get('docs', id);
-    if (!m || (m.aud && m.aud[v]) || !setupDone()) return;
-    await new Promise(res => { if (!this.waits.has(id)) this.waits.set(id, []); this.waits.get(id).push(res); this.enqueue([id], true); });
-  },
-  async run() {
-    if (this.busy) return;
-    this.busy = true;
-    try {
-      while (this.q.length) {
-        const id = this.q.shift(); this.cur = id;
-        this.ui(true);
-        try { await this.doc(id); }
-        catch (e) { if (e && e.quota) { toast('The phone is out of storage, so audio could not be prepared.', 6000); this.q = []; } }
-        this.cur = null; this.done++;
-        const w = this.waits.get(id); if (w) { this.waits.delete(id); w.forEach(f => f()); }
-      }
-    } finally {
-      this.busy = false; this.cur = null; this.total = 0; this.done = 0;
-      this.waits.forEach(ws => ws.forEach(f => f())); this.waits.clear();
-      this.ui(true);
-    }
-  },
-  async doc(id) {
-    const m = await DB.get('docs', id);
-    if (!m) return;
-    await TTS.start(false);
-    const v = engId();
-    if (m.aud && m.aud[v]) return;
-    const data = await docData(id);
-    const idxs = [];
-    data.sents.forEach((s, i) => { if (hasLetters(speakable(s.t))) idxs.push(i); });
-    this.name = m.name; this.sN = idxs.length; this.sI = 0; this.paint();
-    const t0 = performance.now();
-    const have = new Set(await DB.req('audio', 'readonly', t => t.objectStore('audio').getAllKeys(IDBKeyRange.bound(id + ':' + v + ':', id + ':' + v + ':\uffff'))));
-    let miss = 0, wr = null;
-    for (const i of idxs) {
-      if (this.dropped.has(id)) return;
-      if (have.has(akey(id, v, i))) { this.sI++; continue; }
-      while (P.running && !P.paused && P.ctx && P.nextStart - P.ctx.currentTime < 8) await sleep(150);
-      if (await DB.req('audio', 'readonly', t => t.objectStore('audio').count(akey(id, v, i)))) { this.sI++; continue; }
-      const text = speakable(data.sents[i].t);
-      let out = null, errs = 0;
-      for (;;) {
-        try {
-          const t0 = performance.now();
-          out = await Promise.race([TTS.gen(text, v), new Promise((_, rj) => setTimeout(() => rj(new Error('slow')), 60000))]);
-          this.gs = (this.gs || 0) + (performance.now() - t0) / 1000; this.as = (this.as || 0) + out.samples.length / (out.sr || 22050);
-          lsSet('vk_prepx', (this.as / Math.max(0.001, this.gs)).toFixed(1));
-          break;
-        }
-        catch (e) { if (e.message === 'cleared') { await sleep(250); if (this.dropped.has(id)) return; continue; } if (++errs > 2) break; }
-      }
-      if (this.dropped.has(id)) return;
-      if (out && out.samples) {
-        try { if (wr) await wr; wr = DB.put('audio', { id: akey(id, v, i), pcm: f2i(out.samples), sr: out.sr || 22050, t: text }); }
-        catch (e) { if (e && e.name === 'QuotaExceededError') { e.quota = true; } throw e; }
-      } else miss++;
-      this.sI++;
-      this.paint();
-    }
-    try { if (wr) await wr; } catch (e) { if (e && e.name === 'QuotaExceededError') e.quota = true; throw e; }
-    if (this.dropped.has(id)) return;
-    const m2 = await DB.get('docs', id);
-    if (!m2) return;
-    m2.aud = Object.assign({}, m2.aud, { [v]: { ms: Math.round(performance.now() - t0), n: idxs.length, miss } });
-    await DB.put('docs', m2);
-    const row = S.docs.find(d => d.id === id); if (row) row.aud = m2.aud;
-    this.ui(false);
-  },
-  pct() { return this.sN ? Math.min(100, Math.round(this.sI / this.sN * 100)) : 0; },
-  paint() {
-    const r = this.cur && document.querySelector('.ring[data-ring="' + this.cur + '"]');
-    if (r) { r.style.setProperty('--p', this.pct()); r.firstElementChild.textContent = this.pct() + '%'; }
-    if (P.waitPrep && P.running) setStatus('Preparing audio ' + this.pct() + '%');
-  },
-  ui(full) {
-    if (document.querySelector('.doc.dragging')) return;
-    if (S.view === 'container') render(); else if (full && S.view === 'home') render();
-  }
-};
-try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (_) {}
 
 /* ---------------------------------------------------------------- playback speed (pitch-preserving time stretch) */
 const SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2];
 const fmtSpeed = s => (s === 1 ? '1' : String(s)) + '×';
-function stretch(x, sr, rate) {
-  const n = x.length;
-  if (Math.abs(rate - 1) < 0.01 || n < 64) return x;
-  const win = Math.round(sr * 0.032) & ~1, hs = win >> 1, ha = hs * rate, tol = Math.round(sr * 0.006);
-  const outLen = Math.ceil(n / rate) + win;
-  const out = new Float32Array(outLen), norm = new Float32Array(outLen);
-  const hann = new Float32Array(win);
-  for (let i = 0; i < win; i++) hann[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / win);
-  let prev = 0, pos = 0;
-  for (let k = 0; ; k++) {
-    const nominal = Math.round(k * ha);
-    if (nominal >= n) break;
-    let best = nominal;
-    if (k > 0) {
-      const target = prev + hs;
-      if (target + win <= n) {
-        let bc = -Infinity;
-        for (let d = -tol; d <= tol; d += 2) {
-          const s = nominal + d;
-          if (s < 0 || s + win > n) continue;
-          let c = 0, e = 1e-9;
-          for (let i = 0; i < win; i += 2) { const v = x[s + i]; c += v * x[target + i]; e += v * v; }
-          c /= Math.sqrt(e);
-          if (c > bc) { bc = c; best = s; }
-        }
-      }
-    }
-    for (let i = 0; i < win; i++) {
-      const j = pos + i; if (j >= outLen) break;
-      const v = best + i < n ? x[best + i] : 0;
-      out[j] += v * hann[i]; norm[j] += hann[i];
-    }
-    pos += hs; prev = best;
-  }
-  const len = Math.min(outLen, Math.round(n / rate));
-  const res = new Float32Array(len);
-  for (let i = 0; i < len; i++) res[i] = norm[i] > 1e-3 ? out[i] / norm[i] : 0;
-  return res;
-}
 
 /* ---------------------------------------------------------------- player */
 const P = {
-  ctx: null, dest: null, el: null, token: 0, plan: [], gen: null, items: [], nextStart: 0,
-  running: false, paused: false, genDone: false, pumping: false, cur: null, status: '', timer: null,
-  planKey: null, saveT: null, speed: (() => { const s = parseFloat(lsGet('vk_speed', '1')); return SPEEDS.includes(s) ? s : 1; })()
+  el: null, token: 0, plan: [], gen: null, nq: 0, nu: [], running: false, paused: false, genDone: false,
+  pumping: false, cur: null, status: '', planKey: null, saveT: null, voiceObj: null, lastSpeak: 0,
+  speed: (() => { const s = parseFloat(lsGet('vk_speed', '1')); return SPEEDS.includes(s) ? s : 1; })()
 };
+const hasSpeech = () => 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
 
+/* A silent looping sound keeps the phone treating Vaachak as a media player, so the lock screen shows controls. */
+function silentWav() {
+  const sr = 8000, n = sr, b = new ArrayBuffer(44 + n), v = new DataView(b);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + n, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true); w(36, 'data'); v.setUint32(40, n, true);
+  new Uint8Array(b, 44).fill(128);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+}
 function ensureAudio() {
-  if (P.ctx) return;
-  const AC = window.AudioContext || window.webkitAudioContext;
-  P.ctx = new AC({ latencyHint: 'playback' });
-  P.dest = P.ctx.createMediaStreamDestination();
-  P.el = new Audio();
-  P.el.srcObject = P.dest.stream;
+  if (P.el) return;
+  P.el = new Audio(silentWav());
+  P.el.loop = true; P.el.volume = 0.01;
   P.el.setAttribute('playsinline', '');
   if ('mediaSession' in navigator) {
-    const ms = navigator.mediaSession;
-    const set = (a, f) => { try { ms.setActionHandler(a, f); } catch (_) {} };
+    const set = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch (_) {} };
     set('play', () => Player.toggle(true));
     set('pause', () => Player.toggle(false));
     set('previoustrack', () => Player.prevDoc());
@@ -814,60 +568,67 @@ function ensureAudio() {
   }
 }
 
+/* The voice is the phone's own default voice (Google Text-to-speech). There is no voice list in the app. */
+function pickVoice() {
+  if (!hasSpeech()) return null;
+  const vs = speechSynthesis.getVoices() || [];
+  const en = vs.filter(v => /^en([-_]|$)/i.test(v.lang));
+  P.voiceObj = en.find(v => v.default) || en.find(v => /en[-_]US/i.test(v.lang) && v.localService) || en.find(v => /en[-_]US/i.test(v.lang)) || en[0] || null;
+  return P.voiceObj;
+}
+function loadVoices() {
+  if (!hasSpeech()) return Promise.resolve();
+  return new Promise(res => {
+    if ((speechSynthesis.getVoices() || []).length) { pickVoice(); return res(); }
+    const done = () => { pickVoice(); res(); };
+    speechSynthesis.addEventListener('voiceschanged', done, { once: true });
+    setTimeout(done, 1500);
+  });
+}
+
 const Player = {
   async start(plan, di, si, key) {
-    if (!TTS.ready) {
-      if (!setupDone()) { toast('First download the voice on the home screen.'); return; }
-      toast('Starting the voice. Please wait…');
-      try { await TTS.start(false); } catch (e) { lsSet('vk_ph', '0'); lsSet('vk_setup', '0'); toast('The voice needs to be downloaded again. Use the button on the home screen.', 6000); render(); return; }
-    }
+    if (!hasSpeech()) { toast('This phone cannot read aloud in this browser.', 5000); return; }
     ensureAudio();
     this.hardStop(false);
+    if (!P.voiceObj) pickVoice();
     P.plan = plan; P.planKey = key || null;
     P.gen = { d: di, s: si };
-    P.fresh = true;
-    P.running = true; P.paused = false; P.genDone = false;
-    P.cur = null;
-    P.nextStart = 0;
-    try { await P.ctx.resume(); } catch (_) {}
-    try { await P.el.play(); } catch (_) {}
-    if (!P.timer) P.timer = setInterval(tick, 200);
-    setStatus('Preparing…');
+    P.running = true; P.paused = false; P.genDone = false; P.cur = null;
+    try { P.el.play(); } catch (_) {}
+    setStatus('Starting…');
     updatePlayerUI();
     pump();
   },
   hardStop(hide) {
-    P.token++; P.ensId = null; P.waitPrep = false;
-    P.pumping = false;
-    for (const it of P.items) { try { it.src.stop(); } catch (_) {} }
-    P.items = [];
-    TTS.clear();
-    P.nextStart = 0;
+    P.token++; P.pumping = false; P.nq = 0; P.nu = [];
+    try { speechSynthesis.cancel(); } catch (_) {}
     if (hide) {
       P.running = false; P.paused = false; P.cur = null; P.planKey = null;
-      if (P.timer) { clearInterval(P.timer); P.timer = null; }
       if (P.el) P.el.pause();
       if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';
     }
   },
   stop() { savePosNow(); this.hardStop(true); updatePlayerUI(); markNow(); refreshRows(); },
-  async seek(ref) {
-    P.token++;
-    for (const it of P.items) { try { it.src.stop(); } catch (_) {} }
-    P.items = []; TTS.clear();
-    P.waitPrep = false;
-    P.nextStart = 0; P.gen = { d: ref.d, s: ref.s }; P.fresh = true; P.genDone = false; P.pumping = false;
-    P.running = true;
-    if (P.paused) { P.paused = false; try { await P.ctx.resume(); } catch (_) {} }
-    setStatus('Preparing…');
+  seek(ref) {
+    P.token++; P.pumping = false; P.nq = 0; P.nu = [];
+    try { speechSynthesis.cancel(); } catch (_) {}
+    P.gen = { d: ref.d, s: ref.s }; P.genDone = false; P.running = true; P.paused = false;
+    try { P.el && P.el.play(); } catch (_) {}
+    setStatus('Starting…');
     updatePlayerUI();
     pump();
   },
-  async toggle(play) {
+  toggle(play) {
     if (!P.running) return;
     const want = play === undefined ? P.paused : play;
-    if (want && P.paused) { P.paused = false; try { await P.ctx.resume(); } catch (_) {} try { await P.el.play(); } catch (_) {} }
-    else if (!want && !P.paused) { P.paused = true; try { await P.ctx.suspend(); } catch (_) {} savePosNow(); }
+    if (want && P.paused) { try { P.el && P.el.play(); } catch (_) {} this.seek(P.cur ? P.cur.ref : P.gen); return; }
+    if (!want && !P.paused) {
+      P.paused = true; savePosNow();
+      P.token++; P.pumping = false; P.nq = 0; P.nu = [];
+      try { speechSynthesis.cancel(); } catch (_) {}
+      try { P.el && P.el.pause(); } catch (_) {}
+    }
     updatePlayerUI(); refreshRows();
   },
   async fwd() {
@@ -896,28 +657,14 @@ const Player = {
   }
 };
 
-/* Only the very first sentence of a play session may be split, so the first words start sooner.
-   Everything after that is spoken as whole sentences, which keeps the voice smooth. */
-function chunkFirst(t) {
-  if (t.length <= 120) return [t];
-  const mid = t.length / 2;
-  let best = -1, bd = 1e9;
-  for (const m of t.matchAll(/[,;:\u2014]\s/g)) {
-    const i = m.index + 1, d = Math.abs(i - mid);
-    if (i > t.length * 0.3 && i < t.length * 0.75 && d < bd) { bd = d; best = i; }
-  }
-  if (best < 0) return [t];
-  return [t.slice(0, best).trim(), t.slice(best).trim()];
-}
-
+/* Keeps two or three sentences queued in the phone's voice, so there is no gap between sentences. */
 async function pump() {
   if (P.pumping) return;
   P.pumping = true;
   const tk = P.token;
   try {
-    while (tk === P.token && P.running) {
-      const now = P.ctx.currentTime;
-      if (P.items.length >= 1 && P.nextStart - now > 22) { await sleep(300); continue; }
+    while (tk === P.token && P.running && !P.paused) {
+      if (P.nq >= 3) { await sleep(120); continue; }
       const ref = P.gen;
       const dd = P.plan[ref.d];
       if (!dd) { P.genDone = true; break; }
@@ -929,71 +676,51 @@ async function pump() {
       }
       const sent = data.sents[ref.s];
       const text = speakable(sent.t);
-      if (!/[A-Za-z0-9À-ɏ]/.test(text)) { P.gen = { d: ref.d, s: ref.s + 1 }; continue; }
-      {
-        const rec = await DB.get('audio', akey(dd.id, engId(), ref.s));
-        if (tk !== P.token) return;
-        if (rec && rec.t === text) {
-          P.fresh = false;
-          schedule(ref, sent, { samples: i2f(rec.pcm), sr: rec.sr }, true);
-          P.gen = { d: ref.d, s: ref.s + 1 };
-          continue;
-        }
-      }
-      const chunks = P.fresh ? chunkFirst(text) : [text];
-      P.fresh = false;
-      for (let ci = 0; ci < chunks.length; ci++) {
-        let out;
-        try { out = await TTS.gen(chunks[ci]); }
-        catch (e) {
-          if (tk !== P.token || e.message === 'cleared') return;
-          continue;
-        }
-        if (tk !== P.token) return;
-        if (chunks.length === 1 && out.samples) DB.put('audio', { id: akey(dd.id, engId(), ref.s), pcm: f2i(out.samples), sr: out.sr || 22050, t: text }).catch(() => {});
-        schedule(ref, sent, out, ci === chunks.length - 1);
-      }
       P.gen = { d: ref.d, s: ref.s + 1 };
+      if (!hasLetters(text)) continue;
+      speak(text, { d: ref.d, s: ref.s }, sent, tk);
     }
   } finally { if (tk === P.token) P.pumping = false; }
+  if (tk === P.token && P.genDone && P.nq <= 0 && P.running && !P.paused) finishPlan();
 }
 
-function schedule(ref, sent, out, last) {
-  const sr0 = out.sr || 24000;
-  const smp = P.speed === 1 ? out.samples : stretch(out.samples, sr0, P.speed);
-  const buf = P.ctx.createBuffer(1, smp.length, sr0);
-  buf.copyToChannel(smp, 0);
-  const src = P.ctx.createBufferSource();
-  src.buffer = buf;
-  src.connect(P.dest);
-  const now = P.ctx.currentTime;
-  const start = Math.max(P.nextStart, now + 0.08);
-  src.start(start);
-  const end = start + buf.duration;
-  P.nextStart = end + (!last ? 0.04 : sent.para ? 0.45 : 0.14) / P.speed;
-  P.items.push({ ref, start, end, src, sent });
+function speak(text, ref, sent, tk) {
+  const u = new SpeechSynthesisUtterance(text);
+  if (P.voiceObj) { u.voice = P.voiceObj; u.lang = P.voiceObj.lang; } else u.lang = 'en-US';
+  u.rate = P.speed;
+  P.nq++; P.nu.push(u); P.lastSpeak = Date.now();
+  let counted = true;
+  const drop = () => { if (counted) { counted = false; if (tk === P.token) P.nq--; } P.nu = P.nu.filter(x => x !== u); };
+  u.onstart = () => { if (tk !== P.token) return; P.lastSpeak = Date.now(); setStatus(''); setCurrent({ ref, sent }); };
+  u.onend = () => {
+    P.lastSpeak = Date.now();
+    drop();
+    if (tk !== P.token) return;
+    if (P.genDone && P.nq <= 0) finishPlan(); else if (!P.pumping) pump();
+  };
+  u.onerror = e => {
+    drop();
+    if (tk !== P.token || (e && (e.error === 'canceled' || e.error === 'interrupted'))) return;
+    if (P.genDone && P.nq <= 0) finishPlan(); else if (!P.pumping) pump();
+  };
+  try { speechSynthesis.speak(u); } catch (_) { drop(); }
 }
 
-function tick() {
-  if (!P.running) return;
-  const now = P.ctx.currentTime;
-  let cur = null;
-  for (const it of P.items) { if (now >= it.start - 0.02 && now < it.end + 0.4) cur = it; }
-  if (cur && (!P.cur || P.cur.ref.d !== cur.ref.d || P.cur.ref.s !== cur.ref.s)) setCurrent(cur);
-  P.items = P.items.filter(it => it.end > now - 3);
-  if (!P.paused) {
-    const waiting = !cur && !P.genDone && now > P.nextStart;
-    setStatus(waiting ? 'Preparing…' : '');
-  }
-  if (P.genDone && !P.pumping && now > P.nextStart + 0.2 && P.items.every(it => it.end < now)) finishPlan();
+/* If the phone's voice stalls (for example after the screen was off), start again from the current sentence. */
+function selfHeal() {
+  if (!P.running || P.paused || P.pumping) return;
+  let speaking = false; try { speaking = speechSynthesis.speaking || speechSynthesis.pending; } catch (_) {}
+  if (!speaking && !P.genDone && Date.now() - P.lastSpeak > 8000) Player.seek(P.cur ? P.cur.ref : P.gen);
 }
+setInterval(selfHeal, 3000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(selfHeal, 400); });
 
 function setStatus(s) { if (P.status !== s) { P.status = s; updatePlayerUI(); } }
 
 function setCurrent(it) {
   P.cur = it;
   const dd = P.plan[it.ref.d];
-  if (dd) { dd.pos = it.ref.s; saveSoon(dd.id, it.ref.s); }
+  if (dd) { dd.pos = it.ref.s; setPosMem(dd.id, it.ref.s); saveSoon(dd.id, it.ref.s); }
   if (dd && P.planKey && P.planKey.startsWith('c:')) saveContainerLast(P.planKey.slice(2), dd.id);
   updatePlayerUI(); markNow(); refreshRows();
   if ('mediaSession' in navigator && dd) {
@@ -1011,7 +738,7 @@ async function saveSoon(id, pos) {
 }
 function savePosNow() { clearTimeout(P.saveT); if (P.saveArgs) { savePos(...P.saveArgs); P.saveArgs = null; } }
 async function savePos(id, pos) {
-  try { const m = await DB.get('docs', id); if (m) { m.pos = pos; await DB.put('docs', m); const row = S.docs.find(d => d.id === id); if (row) row.pos = pos; } } catch (_) {}
+  try { const m = await DB.get('docs', id); if (m) { m.pos = pos; await DB.put('docs', m); setPosMem(id, pos); } } catch (_) {}
 }
 async function saveContainerLast(cid, did) {
   const c = S.containers.find(x => x.id === cid);
@@ -1087,12 +814,12 @@ async function loadData() {
   S.containers = (await DB.all('containers')).sort((a, b) => a.order - b.order);
   S.counts = {};
   const docs = await DB.all('docs');
+  S.all = docs;
   for (const d of docs) S.counts[d.cid] = (S.counts[d.cid] || 0) + 1;
   if (S.cid) {
     S.docs = (await DB.byCid(S.cid)).sort((a, b) => a.order - b.order);
     const dr = await DB.get('texts', 'draft:' + S.cid);
     S.draftN = dr && dr.pages ? dr.pages.length : 0;
-    if (S.view === 'container') Prep.enqueueMissing(S.docs);
   }
 }
 
@@ -1112,34 +839,57 @@ function setMode(m) {
 }
 
 function setupCardHTML() {
-  if (phDone()) return '';
   const st = S.setup;
   if (st.running) {
-    return `<div class="card gb" id="setupCard"><b>Downloading the voice</b>
+    return `<div class="card gb" id="setupCard"><b>Saving the app for offline use</b>
       <div class="prog"><i id="suBar" style="width:${Math.round(st.pct * 100)}%"></i></div>
       <div class="muted small-t" id="suTxt"><span class="spin"></span>${esc(st.text)}</div></div>`;
   }
-  return `<div class="card gb" id="setupCard"><b>${piperDone() ? 'Get the new faster voice' : 'Download the voice'}</b>
-    <p class="hint">One time only, about 80 MB. Please use Wi-Fi. After this, Vaachak reads to you fully offline, and prepares audio much faster.</p>
+  if (toolsDone() && !st.error) return '';
+  return `<div class="card gb" id="setupCard"><b>Save for offline use</b>
+    <p class="hint">One time only, about 20 MB. After this, Vaachak works fully offline.</p>
     ${st.error ? `<p style="color:var(--danger);font-weight:700">${esc(st.error)}</p>` : ''}
-    <button class="btn gold block" data-act="setup">${IC.download} Download voice</button></div>`;
+    <button class="btn gold block" data-act="setup">${IC.download} Save now</button></div>`;
 }
 
 function verText() {
-  const eng = TTS.eng === 'ph' ? 'fast voice' : TTS.eng === 'pi' ? 'standard voice' : (phDone() ? 'fast voice' : 'no voice yet');
-  const x = lsGet('vk_prepx', '');
-  return `Vaachak (VAA-CHAK) v${APP_VERSION} · ${eng}${x ? ' · ' + x + '× real time' : ''}`;
+  const v = P.voiceObj ? ' · voice ' + P.voiceObj.lang : (hasSpeech() ? '' : ' · no voice on this browser');
+  return `Vaachak (VAA-CHAK) v${APP_VERSION}${v}`;
 }
 function updateVer() { const e = document.getElementById('verLine'); if (e) e.textContent = verText(); }
 
-async function flushOld() {
-  if (!phDone()) return;
-  try {
-    for (const d of await DB.all('docs')) {
-      await DB.req('audio', 'readwrite', t => t.objectStore('audio').delete(IDBKeyRange.bound(d.id + ':female:', d.id + ':female:\uffff')));
-      if (d.aud && d.aud.female) { delete d.aud.female; await DB.put('docs', d); }
-    }
-  } catch (_) {}
+/* One time, after updating from the old voice-engine versions: remove every leftover file and setting. */
+async function cleanupOld() {
+  if (lsGet('vk_clean3', '0') === '1') return;
+  if (toolsDone()) lsSet('vk_tools', '1');
+  try { for (const d of await DB.all('docs')) if (d.aud) { delete d.aud; await DB.put('docs', d); } } catch (_) {}
+  for (const k of ['vk_ph', 'vk_phspec', 'vk_prepx', 'vk_voice', 'vk_mig', 'vk_rtf', 'vk_setup']) { try { localStorage.removeItem(k); } catch (_) {} }
+  try { sessionStorage.removeItem('vk_iso'); } catch (_) {}
+  try { if (window.caches) for (const k of await caches.keys()) if (k === 'vaachak-ph' || k.startsWith('phonon') || k === 'transformers-cache') await caches.delete(k); } catch (_) {}
+  try { if (window.caches) { const lib = await caches.open('vaachak-lib-v2'); for (const r of await lib.keys()) if (/\/(lib\/(phonon|ort|piper)|voices)\//.test(new URL(r.url).pathname)) await lib.delete(r); } } catch (_) {}
+  try { if (indexedDB.databases) for (const x of await indexedDB.databases()) if (x.name && x.name !== 'vaachak') indexedDB.deleteDatabase(x.name); } catch (_) {}
+  try { if (navigator.storage && navigator.storage.getDirectory) { const root = await navigator.storage.getDirectory(); for await (const [n] of root.entries()) await root.removeEntry(n, { recursive: true }); } } catch (_) {}
+  lsSet('vk_clean3', '1');
+}
+
+/* Reading position helpers (for the movable sliders) */
+function setPosMem(id, pos) { for (const arr of [S.docs, S.all]) { const r = arr && arr.find(x => x.id === id); if (r) r.pos = pos; } }
+function contProg(cid) {
+  const docs = (S.all || []).filter(d => d.cid === cid).sort((a, b) => a.order - b.order);
+  const c = S.containers.find(x => x.id === cid);
+  let i = c && c.last ? docs.findIndex(d => d.id === c.last) : 0; if (i < 0) i = 0;
+  let total = 0, before = 0;
+  docs.forEach((d, k) => { const n = d.sent || 1; total += n; if (k < i) before += n; });
+  const off = docs.length ? Math.min(total - 1, before + (docs[i].pos || 0)) : 0;
+  return { total, off, pct: total ? Math.round(off / total * 100) : 0, n: docs.length };
+}
+const seekHTML = (attr, max, val, label, pct) => `<input type="range" class="seek" ${attr} min="0" max="${max}" step="1" value="${val}" style="--v:${max ? (val / max * 100).toFixed(1) : 0}%" aria-label="${esc(label)}" aria-valuetext="${pct} percent">`;
+
+function contSeekRow(cid) {
+  const pr = contProg(cid);
+  if (pr.total < 2) return '';
+  const c = S.containers.find(x => x.id === cid);
+  return `<div class="seekrow">${seekHTML(`data-cid="${cid}"`, pr.total - 1, pr.off, 'Reading position across all documents in ' + (c ? c.name : ''), pr.pct)}<span class="seeklbl" data-clbl="${cid}">${pr.pct}% of all</span></div>`;
 }
 
 function homeHTML() {
@@ -1159,7 +909,7 @@ function homeHTML() {
         <button class="play-c ${on ? 'on' : ''}" data-act="playc" data-cid="${c.id}" aria-label="${on ? 'Pause' : 'Play all in'} ${esc(c.name)}">${on ? IC.pause : IC.play}</button>
         ${c.last ? `<button class="mini" data-act="restartc" data-cid="${c.id}" aria-label="Start ${esc(c.name)} over from the first document">${IC.restart}</button>` : ''}
         <button class="mini" data-act="renc" data-cid="${c.id}" aria-label="Rename ${esc(c.name)}">${IC.pencil}</button>
-        <button class="mini" data-act="delc" data-cid="${c.id}" aria-label="Delete ${esc(c.name)}">${IC.trash}</button></div>`;
+        <button class="mini" data-act="delc" data-cid="${c.id}" aria-label="Delete ${esc(c.name)}">${IC.trash}</button>${contSeekRow(c.id)}</div>`;
     }
   }
   h += `<div class="ver" id="verLine">${verText()}</div>`;
@@ -1170,16 +920,15 @@ function docRowHTML(d) {
   const pct = d.sent ? Math.min(100, Math.round((d.pos / d.sent) * 100)) : 0;
   const isCur = playingDocId() === d.id;
   const on = isCur && !P.paused;
-  const au = Prep.has(d) ? ` · Ready (${(d.aud[engId()].ms / 1000).toFixed(1)} s)` : '';
-  const ring = Prep.pending(d.id) ? (Prep.cur === d.id ? `<span class="ringw"><small>Prep</small><span class="ring" data-ring="${d.id}" style="--p:${Prep.pct()}"><b>${Prep.pct()}%</b></span></span>` : `<span class="ringw"><small>Prep</small><span class="ring wait" data-ring="${d.id}" style="--p:0"><b>…</b></span></span>`) : '';
-  const meta = `${d.pageCount} ${d.pageCount === 1 ? 'page' : 'pages'} · ${d.words.toLocaleString('en-IN')} words${au}`;
+  const meta = `${d.pageCount} ${d.pageCount === 1 ? 'page' : 'pages'} · ${d.words.toLocaleString('en-IN')} words`;
+  const sl = d.sent > 1 ? seekHTML(`data-did="${d.id}"`, d.sent - 1, Math.min(d.pos || 0, d.sent - 1), 'Reading position in ' + d.name, pct) : '';
   return `<div class="doc gb ${isCur ? 'playing' : ''}" data-did="${d.id}">
     <span class="grip" aria-hidden="true">${IC.grip}</span>
-    <button class="info" data-act="opend" data-did="${d.id}" aria-label="Open ${esc(d.name)}"><div class="dname">${esc(d.name)}</div><div class="dmeta">${meta}${pct ? ' · ' + pct + '% read' : ''}</div>${pct ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ''}</button>
-    ${ring}<button class="play-c ${on ? 'on' : ''}" data-act="playd" data-did="${d.id}" aria-label="${on ? 'Pause' : 'Play'} ${esc(d.name)}">${on ? IC.pause : IC.play}</button>
+    <button class="info" data-act="opend" data-did="${d.id}" aria-label="Open ${esc(d.name)}"><div class="dname">${esc(d.name)}</div><div class="dmeta">${meta}<span class="pc">${pct ? ' · ' + pct + '% read' : ''}</span></div></button>
+    <button class="play-c ${on ? 'on' : ''}" data-act="playd" data-did="${d.id}" aria-label="${on ? 'Pause' : 'Play'} ${esc(d.name)}">${on ? IC.pause : IC.play}</button>
     ${pct ? `<button class="mini" data-act="restartd" data-did="${d.id}" aria-label="Start ${esc(d.name)} from the beginning">${IC.restart}</button>` : ''}
     <button class="mini" data-act="rend" data-did="${d.id}" aria-label="Rename ${esc(d.name)}">${IC.pencil}</button>
-    <button class="mini" data-act="deld" data-did="${d.id}" aria-label="Delete ${esc(d.name)}">${IC.trash}</button></div>`;
+    <button class="mini" data-act="deld" data-did="${d.id}" aria-label="Delete ${esc(d.name)}">${IC.trash}</button>${sl ? `<div class="seekrow dseek">${sl}</div>` : ''}</div>`;
 }
 
 function containerHTML() {
@@ -1189,6 +938,7 @@ function containerHTML() {
   let h = `<div class="backrow"><button class="icon-btn" data-act="home" aria-label="Back to containers">${IC.back}</button><div class="ttl">${esc(c.name)}</div>
     <button class="icon-btn" data-act="renc" data-cid="${c.id}" aria-label="Rename container">${IC.pencil}</button></div>
     <button class="btn gold block" data-act="playc" data-cid="${c.id}" ${S.docs.length ? '' : 'disabled'}>${on ? IC.pause + ' Pause' : IC.play + (c.last ? ' Continue playing all' : ' Play all')}</button>
+    ${S.docs.length ? `<div id="contSeekWrap">${contSeekRow(c.id)}</div>` : ''}
     ${S.docs.length ? `<button class="btn block" data-act="restartc" data-cid="${c.id}">${IC.restart} Start over from the first document</button>` : ''}
     <div class="addgrid">
       <button class="tile gb" data-act="addfiles">${IC.file}Files</button>
@@ -1253,15 +1003,26 @@ async function render() {
 }
 
 function refreshRows() {
+  if (S.sliding) return;
   if (S.view === 'container') {
     const list = $('#docList');
     if (list && !dragState) {
-      const cur = playingDocId();
       list.querySelectorAll('.doc').forEach(row => {
         const d = S.docs.find(x => x.id === row.dataset.did);
-        if (d) row.outerHTML = docRowHTML(d);
+        if (!d) return;
+        const isCur = playingDocId() === d.id, on = isCur && !P.paused;
+        const sl = row.querySelector('input.seek'), pct = d.sent ? Math.min(100, Math.round((d.pos / d.sent) * 100)) : 0;
+        const shown = sl ? +sl.value : -1, shape = !!row.querySelector('[data-act="restartd"]') === !!pct;
+        const btn = row.querySelector('[data-act="playd"]');
+        if (shape && btn && btn.classList.contains('on') === on) {
+          row.classList.toggle('playing', isCur);
+          if (sl && shown !== d.pos) { sl.value = d.pos; sl.style.setProperty('--v', (d.pos / (d.sent - 1) * 100).toFixed(1) + '%'); }
+          const pc = row.querySelector('.pc'); if (pc) pc.textContent = pct ? ' · ' + pct + '% read' : '';
+        } else row.outerHTML = docRowHTML(d);
       });
     }
+    const cs = $('#contSeek') || view.querySelector('.seekrow input.seek[data-cid]');
+    if (cs) { const pr = contProg(S.cid); cs.max = pr.total - 1; cs.value = pr.off; cs.style.setProperty('--v', (pr.off / Math.max(1, pr.total - 1) * 100).toFixed(1) + '%'); const l = view.querySelector('[data-clbl]'); if (l) l.textContent = pr.pct + '% of all'; }
     const pb = view.querySelector('.btn.gold[data-act="playc"]');
     if (pb) { const c = S.containers.find(x => x.id === S.cid); const on = P.running && P.planKey === 'c:' + S.cid && !P.paused; pb.innerHTML = on ? IC.pause + ' Pause' : IC.play + (c && c.last ? ' Continue playing all' : ' Play all'); }
   } else if (S.view === 'home') {
@@ -1407,6 +1168,58 @@ async function playFrom(did, s) {
   const m = await DB.get('docs', did); if (!m) return;
   const plan = await planFor([m]);
   await Player.start(plan, 0, s, 'd:' + did);
+}
+
+/* ---------------------------------------------------------------- sliders: jump to any place */
+function applySeek(did, s) {
+  if (!P.running) return;
+  const di = P.plan.findIndex(x => x.id === did); if (di < 0) return;
+  P.plan[di].pos = s; P.plan[di].start = s;
+  if (playingDocId() !== did) return; // another document is playing: it will start here when its turn comes
+  if (P.paused) { P.cur = { ref: { d: di, s }, sent: null }; P.gen = { d: di, s }; updatePlayerUI(); markNow(); }
+  else Player.seek({ d: di, s });
+}
+async function seekDoc(did, s) {
+  const m = await DB.get('docs', did); if (!m) return;
+  s = Math.max(0, Math.min((m.sent || 1) - 1, s));
+  m.pos = s; await DB.put('docs', m); setPosMem(did, s);
+  applySeek(did, s);
+}
+async function seekAll(cid, off) {
+  const docs = (await DB.byCid(cid)).sort((a, b) => a.order - b.order);
+  if (!docs.length) return;
+  let acc = 0, i = 0, s = 0;
+  for (i = 0; i < docs.length; i++) {
+    const n = docs[i].sent || 1;
+    if (off < acc + n || i === docs.length - 1) { s = Math.max(0, Math.min(n - 1, off - acc)); break; }
+    acc += n;
+  }
+  const d = docs[i];
+  d.pos = s; await DB.put('docs', d); setPosMem(d.id, s);
+  const c = S.containers.find(x => x.id === cid);
+  if (c) { c.last = d.id; await DB.put('containers', c); }
+  if (P.running && P.planKey === 'c:' + cid) {
+    const di = P.plan.findIndex(x => x.id === d.id);
+    if (di >= 0) {
+      P.plan[di].pos = s; P.plan[di].start = s;
+      if (P.paused) { P.cur = { ref: { d: di, s }, sent: null }; P.gen = { d: di, s }; updatePlayerUI(); markNow(); }
+      else Player.seek({ d: di, s });
+    }
+  }
+}
+function seekPreview(r) {
+  const v = +r.value, max = +r.max;
+  r.style.setProperty('--v', (max ? v / max * 100 : 0).toFixed(1) + '%');
+  let pct;
+  if (r.dataset.did) {
+    const d = (S.docs || []).find(x => x.id === r.dataset.did) || (S.all || []).find(x => x.id === r.dataset.did);
+    pct = d && d.sent ? Math.min(100, Math.round(v / d.sent * 100)) : 0;
+    const pc = r.closest('.doc') && r.closest('.doc').querySelector('.pc'); if (pc) pc.textContent = pct ? ' · ' + pct + '% read' : '';
+  } else {
+    pct = Math.round(v / (max + 1) * 100);
+    const l = r.parentElement.querySelector('[data-clbl]'); if (l) l.textContent = pct + '% of all';
+  }
+  r.setAttribute('aria-valuetext', pct + ' percent');
 }
 
 /* ---------------------------------------------------------------- adding documents */
@@ -1585,7 +1398,7 @@ function attachDrag() {
   list.addEventListener('contextmenu', e => e.preventDefault());
   list.addEventListener('pointerdown', e => {
     const row = e.target.closest('.doc');
-    if (!row || e.target.closest('button.play-c, button.mini') || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    if (!row || e.target.closest('button.play-c, button.mini, input.seek') || (e.pointerType === 'mouse' && e.button !== 0)) return;
     const st = { row, id: e.pointerId, x0: e.clientX, y0: e.clientY, y: e.clientY, active: false, grab: 0 };
     st.timer = setTimeout(() => {
       st.active = true;
@@ -1645,7 +1458,7 @@ function autoScroll() {
   requestAnimationFrame(autoScroll);
 }
 
-/* ---------------------------------------------------------------- one-time setup (voices and tools) */
+/* ---------------------------------------------------------------- one-time setup (save the reading and scanning tools for offline use) */
 async function runSetup() {
   const st = S.setup;
   if (st.running) return;
@@ -1661,33 +1474,19 @@ async function runSetup() {
     try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (_) {}
     st.text = 'Saving the app for offline use'; paint();
     const files = ['lib/pdf/pdf.min.mjs', 'lib/pdf/pdf.worker.min.mjs', 'lib/pdf/mammoth.browser.min.js', 'lib/pdf/jszip.min.js', 'lib/ocr/tesseract.min.js', 'lib/ocr/worker.min.js'];
-    for (let i = 0; i < files.length; i++) { const r = await fetch(abs(files[i])); await r.arrayBuffer(); st.pct = 0.04 * ((i + 1) / files.length); paint(); }
+    for (let i = 0; i < files.length; i++) { const r = await fetch(abs(files[i])); await r.arrayBuffer(); st.pct = 0.4 * ((i + 1) / files.length); paint(); }
     st.text = 'Preparing the scanner'; paint();
     const c = document.createElement('canvas'); c.width = 200; c.height = 60;
     const cx = c.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, 200, 60); cx.fillStyle = '#000'; cx.font = '32px sans-serif'; cx.fillText('Hello', 20, 42);
     await ocrCanvas(c);
-    st.pct = 0.1; paint();
-    st.text = 'Downloading the voice'; paint();
-    TTS.onProgress = m => {
-      if (m.status && !m.total) { st.text = m.status; }
-      if (m.total) {
-        const mb = x => (x / 1048576).toFixed(0);
-        st.pct = 0.1 + 0.9 * Math.min(1, m.loaded / m.total);
-        st.text = `Downloading the voice: ${mb(m.loaded)} of ${mb(m.total)} MB`;
-      }
-      paint();
-    };
-    try { if (TTS.readyP) await TTS.readyP; } catch (_) {}
-    if (TTS.eng !== 'ph') { TTS.readyP = null; TTS.ready = false; TTS.eng = null; try { TTS.ph && TTS.ph.dispose(); } catch (_) {} }
-    await TTS.start(true);
-    lsSet('vk_ph', '1');
-    st.running = false; TTS.onProgress = null;
-    toast('The voice is ready. Vaachak now works offline.', 4500);
-    if (S.view === 'container') Prep.enqueueMissing(S.docs);
+    st.pct = 1; paint();
+    lsSet('vk_tools', '1');
+    st.running = false;
+    toast('Vaachak is ready to work offline.', 4000);
     render();
   } catch (e) {
-    st.running = false; TTS.onProgress = null;
-    st.error = 'Download did not finish: ' + (e.message || e) + ' Please check the internet and try again.';
+    st.running = false;
+    st.error = 'This did not finish: ' + (e.message || e) + ' Please check the internet and try again.';
     render();
   }
 }
@@ -1706,7 +1505,7 @@ document.addEventListener('click', async e => {
   if (e.target.closest('#spdBtn')) {
     P.speed = SPEEDS[(SPEEDS.indexOf(P.speed) + 1) % SPEEDS.length]; lsSet('vk_speed', String(P.speed));
     updatePlayerUI(); toast('Speed ' + fmtSpeed(P.speed), 1200);
-    if (P.running) Player.seek(P.cur ? P.cur.ref : P.gen);
+    if (P.running && !P.paused) Player.seek(P.cur ? P.cur.ref : P.gen);
     return;
   }
   const sEl = e.target.closest('#reader .s');
@@ -1738,9 +1537,32 @@ document.addEventListener('click', async e => {
   else if (a === 'draftx') { if (await confirmBox({ title: 'Discard scanned pages?', msg: 'The unfinished scan will be deleted.', ok: 'Discard' })) { await clearDraft(S.cid); await loadData(); render(); } }
 });
 
+let slideT = null;
+document.addEventListener('pointerdown', e => { if (e.target.closest && e.target.closest('input.seek')) { S.sliding = true; clearTimeout(slideT); } }, true);
+const slideEnd = () => { if (S.sliding) { clearTimeout(slideT); slideT = setTimeout(() => { S.sliding = false; refreshRows(); }, 500); } };
+document.addEventListener('pointerup', slideEnd, true);
+document.addEventListener('pointercancel', slideEnd, true);
+document.addEventListener('input', e => { const r = e.target.closest && e.target.closest('input.seek'); if (r) { S.sliding = true; clearTimeout(slideT); seekPreview(r); } });
+document.addEventListener('change', async e => {
+  const r = e.target.closest && e.target.closest('input.seek'); if (!r) return;
+  seekPreview(r);
+  const v = +r.value;
+  if (r.dataset.did) await seekDoc(r.dataset.did, v); else if (r.dataset.cid) await seekAll(r.dataset.cid, v);
+  slideEnd();
+});
+
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); S.deferred = e; if (S.view === 'home' && !S.setup.running) render(); });
 window.addEventListener('appinstalled', () => { S.deferred = null; toast('Vaachak is installed.'); render(); });
 window.addEventListener('pagehide', savePosNow);
+
+/* While pinch-zooming, the shine animation is paused so the zoom stays smooth. */
+if (window.visualViewport) {
+  let zt = null;
+  visualViewport.addEventListener('resize', () => {
+    document.documentElement.classList.add('zoom'); clearTimeout(zt);
+    zt = setTimeout(() => document.documentElement.classList.remove('zoom'), 450);
+  });
+}
 
 /* ---------------------------------------------------------------- start */
 async function init() {
@@ -1748,22 +1570,16 @@ async function init() {
   $('#pPrevDoc').innerHTML = IC.prev;
   try { await DB.open(); } catch (e) { view.innerHTML = '<div class="empty"><p><b>Storage is not available.</b></p><p>Please open Vaachak in Chrome, not in private mode.</p></div>'; return; }
   history.replaceState({ v: 'home' }, '');
+  await cleanupOld();
   await loadData();
   render();
-  await flushOld();
-  if (S.view === 'container') await loadData();
-  if (!phDone() && navigator.onLine !== false) {
-    const cn = navigator.connection;
-    if (!(cn && (cn.saveData || cn.type === 'cellular'))) setTimeout(() => { if (!S.setup.running && !phDone()) { toast('Downloading the faster voice in the background.', 4000); runSetup(); } }, 2500);
-  }
-  if (setupDone()) setTimeout(() => { TTS.start(false).then(() => { updateVer(); if (S.view === 'container') Prep.enqueueMissing(S.docs); }).catch(() => { toast('The voice could not start.'); }); }, 800);
-  try { if (window.caches) for (const k of await caches.keys()) if (k === 'transformers-cache') await caches.delete(k); } catch (_) {}
+  loadVoices().then(updateVer);
+  if (!toolsDone() && navigator.onLine !== false) setTimeout(() => { if (!S.setup.running && !toolsDone()) { toast('Saving the app for offline use.', 3500); runSetup(); } }, 2500);
   if ('serviceWorker' in navigator) {
     const had = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('sw.js').catch(() => {});
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!had && !self.crossOriginIsolated && !sessionStorage.getItem('vk_iso')) { sessionStorage.setItem('vk_iso', '1'); location.reload(); }
-      else if (had) toast('Vaachak was updated. Close and open it again to use the new version.', 6000);
+      if (had) toast('Vaachak was updated. Close and open it again to use the new version.', 6000);
     });
   }
 }
