@@ -31,9 +31,9 @@ public class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
         }
         @JavascriptInterface public void speak(String id, String text, float rate) {
-            ui.post(() -> { if (TtsService.inst != null) TtsService.inst.speak(id, text, rate); });
+            ui.post(() -> { if (TtsService.inst != null) TtsService.inst.speak(id, text, rate); else TtsService.early.add(new String[]{id, text, String.valueOf(rate)}); });
         }
-        @JavascriptInterface public void stop() { ui.post(() -> { if (TtsService.inst != null) TtsService.inst.stopSpeech(); }); }
+        @JavascriptInterface public void stop() { ui.post(() -> { TtsService.early.clear(); if (TtsService.inst != null) TtsService.inst.stopSpeech(); }); }
         @JavascriptInterface public boolean isSpeaking() { TtsService s = TtsService.inst; return s != null && s.speaking(); }
         @JavascriptInterface public void end() {
             TtsService.wantRun = false;

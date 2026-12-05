@@ -13,6 +13,8 @@ import java.util.ArrayList;
 public class TtsService extends Service {
     static TtsService inst;
     static boolean wantRun;
+    /** Sentences that arrive before the service has finished starting are kept here, not dropped. */
+    static final ArrayList<String[]> early = new ArrayList<>();
     TextToSpeech tts;
     boolean ready;
     PowerManager.WakeLock wl;
@@ -22,6 +24,7 @@ public class TtsService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         inst = this;
+        pending.addAll(early); early.clear();
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vaachak:tts");
         tts = new TextToSpeech(this, status -> {
@@ -33,8 +36,8 @@ public class TtsService extends Service {
                     @Override public void onError(String id) { outstanding--; MainActivity.js("__vkTts('" + id + "','error')"); }
                     @Override public void onStop(String id, boolean interrupted) { outstanding--; }
                 });
-                for (String[] p : pending) doSpeak(p[0], p[1], Float.parseFloat(p[2]));
-                pending.clear();
+                ArrayList<String[]> todo = new ArrayList<>(pending); pending.clear();
+                for (String[] p : todo) doSpeak(p[0], p[1], Float.parseFloat(p[2]));
             }
         });
     }
