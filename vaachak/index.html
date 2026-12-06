@@ -66,7 +66,6 @@ svg.fill{fill:currentColor;stroke:none}
 
 /* main scroll area */
 .view{flex:1 1 auto;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;padding:14px 14px 7rem;overscroll-behavior:contain}
-.view.with-player{padding-bottom:11rem}
 h2{font-size:1.15rem;margin:.2rem 0 .6rem}
 .muted{color:var(--muted)}
 .small-t{font-size:.82rem}
@@ -103,7 +102,6 @@ h2{font-size:1.15rem;margin:.2rem 0 .6rem}
 
 .fab{position:absolute;right:16px;bottom:calc(1.1rem + env(safe-area-inset-bottom,0px));width:4.5rem;height:4.5rem;border-radius:50%;display:grid;place-items:center;z-index:20;box-shadow:var(--sh),var(--shadow)}
 .fab svg{width:1.9rem;height:1.9rem;stroke-width:2.4}
-.app.has-player .fab{bottom:calc(9.4rem + env(safe-area-inset-bottom,0px))}
 
 .install{display:flex;align-items:center;gap:.8rem;margin-bottom:.9rem}
 .install .t{flex:1;font-size:.92rem}
@@ -112,7 +110,7 @@ h2{font-size:1.15rem;margin:.2rem 0 .6rem}
 /* container screen */
 .backrow{display:flex;align-items:center;gap:.2rem;margin:0 0 .5rem -.4rem}
 .backrow .ttl{flex:1;font-size:1.25rem;font-weight:700;overflow-wrap:anywhere;line-height:1.2}
-.addgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:.5rem;margin:.9rem 0 1rem}
+.addgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:.5rem;margin:.9rem 0 1rem}
 .tile{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.35rem;padding:.7rem .2rem;min-height:4.6rem;border-radius:1rem;font-size:.78rem;font-weight:700;text-align:center;color:var(--text)}
 .tile svg{width:1.6rem;height:1.6rem;color:var(--em)}
 .tile:active{filter:brightness(.93)}
@@ -126,7 +124,8 @@ h2{font-size:1.15rem;margin:.2rem 0 .6rem}
 .doc .dmeta{font-size:.8rem;color:var(--muted)}
 .doc.playing{box-shadow:0 0 0 2px var(--gold2)}
 .doc.dragging{z-index:15;position:relative;box-shadow:0 14px 34px rgba(0,0,0,.28);outline:2px solid var(--em);transition:none}
-.doc .play-c{width:3.45rem;height:3.45rem}
+.doc .play-c{width:3.1rem;height:3.1rem}
+.doc .play-c svg{width:1.25rem;height:1.25rem}
 
 /* reader */
 .reader{font-size:1.12rem;line-height:1.75}
@@ -138,21 +137,8 @@ h2{font-size:1.15rem;margin:.2rem 0 .6rem}
 .reader .s.now{background:var(--hl);outline:2px solid var(--gold2);outline-offset:1px}
 .reader .s.past{color:var(--muted)}
 
-/* player */
-.player{position:absolute;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom,0px));border-radius:1.3rem;padding:.65rem .7rem .7rem;z-index:40;box-shadow:var(--shadow)}
-.prow{display:flex;align-items:center;gap:.6rem;margin-bottom:.4rem}
-.pinfo{flex:1;min-width:0}
-.pname{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.psub{font-size:.8rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pill{display:inline-flex;align-items:center;gap:.4rem;min-height:2.6rem;padding:.3rem .9rem;border-radius:1.4rem;font-weight:700;font-size:.9rem;background:var(--surface2);border:1.5px solid var(--line)}
-.pill svg{width:1.1rem;height:1.1rem}
-.pctrl{display:flex;align-items:center;justify-content:space-between;gap:.2rem}
-.pc{width:3.3rem;height:3.3rem;border-radius:50%;display:grid;place-items:center;color:var(--text)}
-.pc:active{background:var(--surface3)}
-.pc svg{width:1.7rem;height:1.7rem}
-.pc.big{width:4.5rem;height:4.5rem;border-radius:50%}
-.pc.big svg{width:2rem;height:2rem}
-.pc.x{color:var(--muted)}
+/* shared speed pill */
+.pill{display:inline-flex;align-items:center;gap:.4rem;min-height:2.6rem;padding:.3rem .9rem;border-radius:1.4rem;font-weight:700;font-size:.9rem;background:var(--surface2);border:1.5px solid var(--line);color:var(--text);flex:none}
 
 /* modal */
 .scrim{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:100;display:flex;align-items:flex-end;justify-content:center;padding:0}
@@ -193,6 +179,25 @@ textarea.field{min-height:11rem;resize:vertical;line-height:1.5}
 #contSeekWrap{margin:.2rem 0 .5rem}
 /* smooth pinch zoom: the shine animation rests while zooming */
 .zoom *,.zoom *::before,.zoom *::after{animation-play-state:paused!important;transition:none!important}
+/* home tiles, continue button, now-reading lines */
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:.7rem;margin-bottom:.8rem}
+.ctile{display:flex;flex-direction:column;gap:.45rem;padding:.7rem .7rem .4rem;border-radius:1.2rem;min-width:0;margin:0}
+.ctile .main{text-align:left;padding:.1rem 0;min-width:0}
+.ctile .name{font-weight:700;font-size:1.05rem;overflow-wrap:anywhere;line-height:1.2;min-height:2.4em}
+.ctile .meta{font-size:.82rem;color:var(--muted);margin-top:.15rem}
+.tbar{height:.45rem;border-radius:.5rem;background:var(--surface3);overflow:hidden}
+.tbar i{display:block;height:100%;background:var(--em);border-radius:.5rem}
+.ctile .btn{min-height:3.1rem;font-size:1rem}
+.ctile .tacts{display:flex;justify-content:flex-end;gap:.1rem}
+.ctile .mini{width:2.6rem;height:2.6rem}
+.btn.cl{display:flex;align-items:center;justify-content:flex-start;gap:.8rem;text-align:left;margin-bottom:.8rem;min-height:4rem}
+.btn.cl svg{width:1.6rem;height:1.6rem;flex:none}
+.cltx{display:flex;flex-direction:column;min-width:0}
+.cltx b{font-size:1.1rem}
+.cltx small{font-size:.85rem;font-weight:700;opacity:.85;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nowline{flex:1 0 100%;padding:.15rem .6rem .1rem 1.6rem;font-size:.95rem;font-weight:600;line-height:1.35;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.nowline.all{padding:.1rem .2rem;margin:0 0 .5rem;font-weight:500}
+.nowline.all:empty{display:none}
 @keyframes sp{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
@@ -211,20 +216,6 @@ textarea.field{min-height:11rem;resize:vertical;line-height:1.5}
   </header>
   <main class="view" id="view" aria-live="polite"></main>
   <button class="fab" id="fab" aria-label="New container" hidden></button>
-  <section class="player gb" id="player" hidden aria-label="Player">
-    <div class="prow">
-      <div class="pinfo"><div class="pname" id="pName"></div><div class="psub" id="pSub"></div></div>
-      <button class="pill" id="spdBtn" aria-label="Playback speed"></button>
-    </div>
-    <div class="pctrl">
-      <button class="pc" id="pPrevDoc" aria-label="Previous document"></button>
-      <button class="pc" id="pBack" aria-label="Previous sentence"></button>
-      <button class="pc big" id="pPlay" aria-label="Play or pause"></button>
-      <button class="pc" id="pFwd" aria-label="Next sentence"></button>
-      <button class="pc" id="pNextDoc" aria-label="Next document"></button>
-      <button class="pc x" id="pClose" aria-label="Stop and close player"></button>
-    </div>
-  </section>
 </div>
 <input type="file" id="fileIn" multiple hidden>
 <input type="file" id="camIn" accept="image/*" capture="environment" hidden>

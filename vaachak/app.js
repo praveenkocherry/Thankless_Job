@@ -1,5 +1,5 @@
 /* Vaachak - listen to your documents. Everything runs on the phone, offline. */
-const APP_VERSION = '3.1.1';
+const APP_VERSION = '3.2.0';
 const $ = (s, r = document) => r.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -607,6 +607,7 @@ const Player = {
     this.hardStop(false);
     if (!P.voiceObj) pickVoice();
     P.plan = plan; P.planKey = key || null;
+    if (key) lsSet('vk_last', key);
     P.gen = { d: di, s: si };
     P.running = true; P.paused = false; P.genDone = false; P.cur = null;
     try { P.el && P.el.play(); } catch (_) {}
@@ -908,25 +909,47 @@ function contSeekRow(cid) {
   return `<div class="seekrow">${seekHTML(`data-cid="${cid}"`, pr.total - 1, pr.off, 'Reading position across all documents in ' + (c ? c.name : ''), pr.pct)}<span class="seeklbl" data-clbl="${cid}">${pr.pct}% of all</span></div>`;
 }
 
+/* The big "Continue listening" button: goes straight back to whatever was playing last. */
+function lastTarget() {
+  const k = lsGet('vk_last', '');
+  if (k.startsWith('c:')) { const c = S.containers.find(x => x.id === k.slice(2)); return c ? { key: k, name: c.name } : null; }
+  if (k.startsWith('d:')) { const d = (S.all || []).find(x => x.id === k.slice(2)); return d ? { key: k, name: d.name } : null; }
+  return null;
+}
+function continueHTML() {
+  const t = lastTarget(); if (!t) return '';
+  const on = P.running && P.planKey === t.key && !P.paused;
+  return `<button class="btn gold block cl" data-act="cont" aria-label="${on ? 'Pause' : 'Continue listening'}: ${esc(t.name)}">${on ? IC.pause : IC.play}<span class="cltx"><b>${on ? 'Pause' : 'Continue listening'}</b><small>${esc(t.name)}</small></span></button>`;
+}
+const nowText = () => (P.cur && P.cur.sent ? P.cur.sent.t : '');
+function nowAllHTML(cid) {
+  if (!(P.running && P.planKey === 'c:' + cid)) return '';
+  const di = P.cur ? P.cur.ref.d : 0, dd = P.plan[di];
+  return `<b>Document ${di + 1} of ${P.plan.length}${dd ? ' · ' + esc(dd.name) : ''}${P.paused ? ' · Paused' : ''}</b>${nowText() ? '<br>' + esc(nowText()) : ''}`;
+}
+
 function homeHTML() {
   let h = '';
   if (!isStandalone() && !NATIVE()) {
     h += `<div class="card gb install"><div class="t"><b>Install Vaachak</b>Add it to your phone like an app.</div><button class="btn primary" data-act="install">Install</button></div>`;
   }
   h += setupCardHTML();
+  h += continueHTML();
   if (!S.containers.length) {
     h += `<div class="empty">${IC.folder}<p><b>No containers yet</b></p><p>Tap the round plus button to make your first container.</p></div>`;
   } else {
+    h += '<div class="tiles">';
     for (const c of S.containers) {
-      const n = S.counts[c.id] || 0;
+      const n = S.counts[c.id] || 0, pr = contProg(c.id);
       const on = P.running && P.planKey === 'c:' + c.id && !P.paused;
-      h += `<div class="card gb cont" data-cid="${c.id}">
-        <button class="main" data-act="open" data-cid="${c.id}" aria-label="Open ${esc(c.name)}"><div class="name">${esc(c.name)}</div><div class="meta">${n} ${n === 1 ? 'document' : 'documents'}</div></button>
-        <button class="play-c ${on ? 'on' : ''}" data-act="playc" data-cid="${c.id}" aria-label="${on ? 'Pause' : 'Play all in'} ${esc(c.name)}">${on ? IC.pause : IC.play}</button>
-        ${c.last ? `<button class="mini" data-act="restartc" data-cid="${c.id}" aria-label="Start ${esc(c.name)} over from the first document">${IC.restart}</button>` : ''}
-        <button class="mini" data-act="renc" data-cid="${c.id}" aria-label="Rename ${esc(c.name)}">${IC.pencil}</button>
-        <button class="mini" data-act="delc" data-cid="${c.id}" aria-label="Delete ${esc(c.name)}">${IC.trash}</button>${contSeekRow(c.id)}</div>`;
+      h += `<div class="card gb ctile" data-cid="${c.id}">
+        <button class="main" data-act="open" data-cid="${c.id}" aria-label="Open ${esc(c.name)}"><div class="name">${esc(c.name)}</div><div class="meta">${n} ${n === 1 ? 'document' : 'documents'}${pr.pct ? ' · ' + pr.pct + '%' : ''}</div></button>
+        <div class="tbar" role="img" aria-label="${pr.pct} percent read"><i style="width:${pr.pct}%"></i></div>
+        <button class="btn gold block" data-act="playc" data-cid="${c.id}" ${n ? '' : 'disabled'} aria-label="${on ? 'Pause' : 'Play all in'} ${esc(c.name)}">${on ? IC.pause + ' Pause' : IC.play + ' Play all'}</button>
+        <div class="tacts"><button class="mini" data-act="renc" data-cid="${c.id}" aria-label="Rename ${esc(c.name)}">${IC.pencil}</button>
+        <button class="mini" data-act="delc" data-cid="${c.id}" aria-label="Delete ${esc(c.name)}">${IC.trash}</button></div></div>`;
     }
+    h += '</div>';
   }
   h += `<div class="ver" id="verLine">${verText()}</div>`;
   return h;
@@ -938,13 +961,13 @@ function docRowHTML(d) {
   const on = isCur && !P.paused;
   const meta = `${d.pageCount} ${d.pageCount === 1 ? 'page' : 'pages'} · ${d.words.toLocaleString('en-IN')} words`;
   const sl = d.sent > 1 ? seekHTML(`data-did="${d.id}"`, d.sent - 1, Math.min(d.pos || 0, d.sent - 1), 'Reading position in ' + d.name, pct) : '';
+  const nt = isCur ? nowText() : '';
   return `<div class="doc gb ${isCur ? 'playing' : ''}" data-did="${d.id}">
     <span class="grip" aria-hidden="true">${IC.grip}</span>
-    <button class="info" data-act="opend" data-did="${d.id}" aria-label="Open ${esc(d.name)}"><div class="dname">${esc(d.name)}</div><div class="dmeta">${meta}<span class="pc">${pct ? ' · ' + pct + '% read' : ''}</span></div></button>
+    <button class="info" data-act="opend" data-did="${d.id}" aria-label="Open ${esc(d.name)}"><div class="dname">${esc(d.name)}</div><div class="dmeta">${meta}</div></button>
     <button class="play-c ${on ? 'on' : ''}" data-act="playd" data-did="${d.id}" aria-label="${on ? 'Pause' : 'Play'} ${esc(d.name)}">${on ? IC.pause : IC.play}</button>
-    ${pct ? `<button class="mini" data-act="restartd" data-did="${d.id}" aria-label="Start ${esc(d.name)} from the beginning">${IC.restart}</button>` : ''}
     <button class="mini" data-act="rend" data-did="${d.id}" aria-label="Rename ${esc(d.name)}">${IC.pencil}</button>
-    <button class="mini" data-act="deld" data-did="${d.id}" aria-label="Delete ${esc(d.name)}">${IC.trash}</button>${sl ? `<div class="seekrow dseek">${sl}</div>` : ''}</div>`;
+    <button class="mini" data-act="deld" data-did="${d.id}" aria-label="Delete ${esc(d.name)}">${IC.trash}</button>${sl ? `<div class="seekrow dseek">${sl}</div>` : ''}${nt ? `<div class="nowline">${esc(nt)}</div>` : ''}</div>`;
 }
 
 function containerHTML() {
@@ -952,14 +975,14 @@ function containerHTML() {
   if (!c) return '';
   const on = P.running && P.planKey === 'c:' + c.id && !P.paused;
   let h = `<div class="backrow"><button class="icon-btn" data-act="home" aria-label="Back to containers">${IC.back}</button><div class="ttl">${esc(c.name)}</div>
+    <button class="pill" id="spdBtn" aria-label="Playback speed ${fmtSpeed(P.speed)}. Tap to change.">${fmtSpeed(P.speed)}</button>
     <button class="icon-btn" data-act="renc" data-cid="${c.id}" aria-label="Rename container">${IC.pencil}</button></div>
     <button class="btn gold block" data-act="playc" data-cid="${c.id}" ${S.docs.length ? '' : 'disabled'}>${on ? IC.pause + ' Pause' : IC.play + (c.last ? ' Continue playing all' : ' Play all')}</button>
-    ${S.docs.length ? `<div id="contSeekWrap">${contSeekRow(c.id)}</div>` : ''}
+    ${S.docs.length ? `<div id="contSeekWrap">${contSeekRow(c.id)}</div><div class="nowline all" id="nowAll">${nowAllHTML(c.id)}</div>` : ''}
     ${S.docs.length ? `<button class="btn block" data-act="restartc" data-cid="${c.id}">${IC.restart} Start over from the first document</button>` : ''}
     <div class="addgrid">
       <button class="tile gb" data-act="addfiles">${IC.file}Files</button>
       <button class="tile gb" data-act="addtext">${IC.text}Type text</button>
-      <button class="tile gb" data-act="addpaste">${IC.paste}Paste</button>
       <button class="tile gb" data-act="scan">${IC.camera}Scan</button></div>`;
   if (S.draftN) h += `<div class="card gb install"><div class="t"><b>Unfinished scan</b>${S.draftN} ${S.draftN === 1 ? 'page is' : 'pages are'} saved.</div><button class="btn primary" data-act="draftgo">Continue</button><button class="mini" data-act="draftx" aria-label="Discard unfinished scan">${IC.trash}</button></div>`;
   if (!S.docs.length) h += `<div class="empty">${IC.file}<p><b>This container is empty</b></p><p>Add files, type or paste text, or scan a page.</p></div>`;
@@ -978,6 +1001,7 @@ async function docViewHTML() {
   const isCur = playingDocId() === m.id;
   const on = isCur && !P.paused;
   let h = `<div class="backrow"><button class="icon-btn" data-act="backc" aria-label="Back">${IC.back}</button><div class="ttl">${esc(m.name)}</div>
+    <button class="pill" id="spdBtn" aria-label="Playback speed ${fmtSpeed(P.speed)}. Tap to change.">${fmtSpeed(P.speed)}</button>
     <button class="icon-btn" data-act="rend" data-did="${m.id}" aria-label="Rename">${IC.pencil}</button>
     <button class="icon-btn" data-act="deld" data-did="${m.id}" data-back="1" aria-label="Delete">${IC.trash}</button></div>
     <button class="btn gold block" data-act="playd" data-did="${m.id}">${on ? IC.pause + ' Pause' : IC.play + (m.pos > 0 && m.pos < m.sent - 1 ? ' Continue' : ' Play')}</button>
@@ -1006,8 +1030,6 @@ async function docViewHTML() {
 
 async function render() {
   const keep = view.scrollTop;
-  app.classList.toggle('has-player', P.running);
-  view.classList.toggle('with-player', P.running);
   $('#fab').hidden = S.view !== 'home';
   $('#fab').innerHTML = IC.plus;
   if (S.view === 'home') view.innerHTML = homeHTML();
@@ -1027,18 +1049,20 @@ function refreshRows() {
         const d = S.docs.find(x => x.id === row.dataset.did);
         if (!d) return;
         const isCur = playingDocId() === d.id, on = isCur && !P.paused;
-        const sl = row.querySelector('input.seek'), pct = d.sent ? Math.min(100, Math.round((d.pos / d.sent) * 100)) : 0;
-        const shown = sl ? +sl.value : -1, shape = !!row.querySelector('[data-act="restartd"]') === !!pct;
+        const sl = row.querySelector('input.seek');
+        const shown = sl ? +sl.value : -1, shape = true;
         const btn = row.querySelector('[data-act="playd"]');
         if (shape && btn && btn.classList.contains('on') === on) {
           row.classList.toggle('playing', isCur);
           if (sl && shown !== d.pos) { sl.value = d.pos; sl.style.setProperty('--v', (d.pos / (d.sent - 1) * 100).toFixed(1) + '%'); }
-          const pc = row.querySelector('.pc'); if (pc) pc.textContent = pct ? ' · ' + pct + '% read' : '';
+          const txt = isCur ? nowText() : ''; let nl = row.querySelector('.nowline');
+          if (txt) { if (!nl) { nl = document.createElement('div'); nl.className = 'nowline'; row.appendChild(nl); } if (nl.textContent !== txt) nl.textContent = txt; } else if (nl) nl.remove();
         } else row.outerHTML = docRowHTML(d);
       });
     }
     const cs = $('#contSeek') || view.querySelector('.seekrow input.seek[data-cid]');
     if (cs) { const pr = contProg(S.cid); cs.max = pr.total - 1; cs.value = pr.off; cs.style.setProperty('--v', (pr.off / Math.max(1, pr.total - 1) * 100).toFixed(1) + '%'); const l = view.querySelector('[data-clbl]'); if (l) l.textContent = pr.pct + '% of all'; }
+    const na = $('#nowAll'); if (na) na.innerHTML = nowAllHTML(S.cid);
     const pb = view.querySelector('.btn.gold[data-act="playc"]');
     if (pb) { const c = S.containers.find(x => x.id === S.cid); const on = P.running && P.planKey === 'c:' + S.cid && !P.paused; pb.innerHTML = on ? IC.pause + ' Pause' : IC.play + (c && c.last ? ' Continue playing all' : ' Play all'); }
   } else if (S.view === 'home') {
@@ -1064,24 +1088,9 @@ function markNow(noScroll) {
 }
 
 function updatePlayerUI() {
-  const pl = $('#player');
-  pl.hidden = !P.running;
-  app.classList.toggle('has-player', P.running);
-  view.classList.toggle('with-player', P.running);
-  if (!P.running) return;
-  const dd = P.cur ? P.plan[P.cur.ref.d] : P.plan[P.gen ? P.gen.d : 0];
-  $('#pName').textContent = dd ? dd.name : '';
-  const total = P.plan.length;
-  const di = P.cur ? P.cur.ref.d : 0;
-  $('#pSub').textContent = P.status || (P.paused ? 'Paused' : (total > 1 ? `Document ${di + 1} of ${total}` : 'Reading'));
-  $('#pPlay').innerHTML = P.paused ? IC.play : IC.pause;
-  $('#pPlay').setAttribute('aria-label', P.paused ? 'Play' : 'Pause');
-  $('#pPrevDoc').innerHTML = IC.prev; $('#pNextDoc').innerHTML = IC.next;
-  $('#pBack').innerHTML = IC.sentBack; $('#pFwd').innerHTML = IC.sentFwd;
-  $('#pClose').innerHTML = IC.close;
-  $('#spdBtn').textContent = fmtSpeed(P.speed);
-  $('#spdBtn').setAttribute('aria-label', 'Playback speed ' + fmtSpeed(P.speed) + '. Tap to change.');
-  if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = P.paused ? 'paused' : 'playing'; } catch (_) {} }
+  const sp = $('#spdBtn');
+  if (sp) { sp.textContent = fmtSpeed(P.speed); sp.setAttribute('aria-label', 'Playback speed ' + fmtSpeed(P.speed) + '. Tap to change.'); }
+  if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = !P.running ? 'none' : P.paused ? 'paused' : 'playing'; } catch (_) {} }
 }
 
 /* ---------------------------------------------------------------- navigation */
@@ -1230,7 +1239,6 @@ function seekPreview(r) {
   if (r.dataset.did) {
     const d = (S.docs || []).find(x => x.id === r.dataset.did) || (S.all || []).find(x => x.id === r.dataset.did);
     pct = d && d.sent ? Math.min(100, Math.round(v / d.sent * 100)) : 0;
-    const pc = r.closest('.doc') && r.closest('.doc').querySelector('.pc'); if (pc) pc.textContent = pct ? ' · ' + pct + '% read' : '';
   } else {
     pct = Math.round(v / (max + 1) * 100);
     const l = r.parentElement.querySelector('[data-clbl]'); if (l) l.textContent = pct + '% of all';
@@ -1318,15 +1326,6 @@ async function addTextDoc(initial) {
     try { await saveDoc(S.cid, name, 'text', [txt], []); toast('Text added.'); } catch (err) { toast(err.message); }
     await loadData(); render();
   });
-}
-
-async function pasteDirect() {
-  let t = '';
-  try { t = await navigator.clipboard.readText(); } catch (_) { t = ''; }
-  if (t && t.trim()) {
-    try { await saveDoc(S.cid, nowName('Pasted'), 'text', [t], []); toast('Pasted text added.'); } catch (e) { toast(e.message); }
-    await loadData(); render();
-  } else addTextDoc();
 }
 
 async function saveDraft(cid, pages) {
@@ -1512,12 +1511,6 @@ document.addEventListener('click', async e => {
   const t = e.target.closest('[data-act]');
   if (e.target.closest('#modeBtn')) { setMode(document.documentElement.dataset.mode === 'dark' ? 'light' : 'dark'); return; }
   if (e.target.closest('#fab')) { newContainer(); return; }
-  if (e.target.closest('#pPlay')) { Player.toggle(); return; }
-  if (e.target.closest('#pBack')) { Player.back(); return; }
-  if (e.target.closest('#pFwd')) { Player.fwd(); return; }
-  if (e.target.closest('#pPrevDoc')) { Player.prevDoc(); return; }
-  if (e.target.closest('#pNextDoc')) { Player.nextDoc(); return; }
-  if (e.target.closest('#pClose')) { Player.stop(); return; }
   if (e.target.closest('#spdBtn')) {
     P.speed = SPEEDS[(SPEEDS.indexOf(P.speed) + 1) % SPEEDS.length]; lsSet('vk_speed', String(P.speed));
     updatePlayerUI(); toast('Speed ' + fmtSpeed(P.speed), 1200);
@@ -1531,6 +1524,11 @@ document.addEventListener('click', async e => {
   if (a === 'install') {
     if (S.deferred) { S.deferred.prompt(); try { await S.deferred.userChoice; } catch (_) {} S.deferred = null; render(); }
     else { const sh = sheet(`<h3>Install Vaachak</h3><p>Open the Chrome menu (the three dots at the top right) and tap <b>Install app</b>, or <b>Add to Home screen</b>.</p><div class="acts"><button class="btn primary" data-x="1">OK</button></div>`); sh.el.addEventListener('click', ev => { if (ev.target.closest('[data-x]')) sh.close(); }); }
+  }
+  else if (a === 'cont') {
+    const tg = lastTarget(); if (!tg) return;
+    if (tg.key.startsWith('c:')) await playContainer(tg.key.slice(2)); else await playDoc(tg.key.slice(2));
+    refreshRows();
   }
   else if (a === 'setup') runSetup();
   else if (a === 'open') go('container', { cid: t.dataset.cid });
@@ -1547,7 +1545,6 @@ document.addEventListener('click', async e => {
   else if (a === 'deld') deleteDoc(t.dataset.did, !!t.dataset.back);
   else if (a === 'addfiles') addFilesFlow();
   else if (a === 'addtext') addTextDoc();
-  else if (a === 'addpaste') pasteDirect();
   else if (a === 'scan') scanFlow();
   else if (a === 'draftgo') { const pgs = await loadDraft(S.cid); if (pgs) scanFlow(pgs); }
   else if (a === 'draftx') { if (await confirmBox({ title: 'Discard scanned pages?', msg: 'The unfinished scan will be deleted.', ok: 'Discard' })) { await clearDraft(S.cid); await loadData(); render(); } }
@@ -1583,7 +1580,6 @@ if (window.visualViewport) {
 /* ---------------------------------------------------------------- start */
 async function init() {
   themeInit();
-  $('#pPrevDoc').innerHTML = IC.prev;
   try { await DB.open(); } catch (e) { view.innerHTML = '<div class="empty"><p><b>Storage is not available.</b></p><p>Please open Vaachak in Chrome, not in private mode.</p></div>'; return; }
   history.replaceState({ v: 'home' }, '');
   await cleanupOld();

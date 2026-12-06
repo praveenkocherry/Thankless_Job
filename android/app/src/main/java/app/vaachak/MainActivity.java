@@ -71,7 +71,11 @@ public class MainActivity extends Activity {
                         File f = new File(getCacheDir(), "cam" + System.currentTimeMillis() + ".jpg");
                         camUri = FileProvider.getUriForFile(MainActivity.this, "app.vaachak.files", f);
                         i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(MediaStore.EXTRA_OUTPUT, camUri).addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    } else { camUri = null; i = p.createIntent(); }
+                    } else {
+                        camUri = null;
+                        boolean imgOnly = p.getAcceptTypes() != null && p.getAcceptTypes().length > 0 && p.getAcceptTypes()[0] != null && p.getAcceptTypes()[0].startsWith("image/");
+                        i = new Intent(MainActivity.this, FileBrowserActivity.class).putExtra("tab", imgOnly ? "images" : "docs").putExtra("multiple", p.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                    }
                     startActivityForResult(i, 7);
                 } catch (Exception e) { chooser = null; return false; }
                 return true;
@@ -85,10 +89,19 @@ public class MainActivity extends Activity {
             Uri[] r = null;
             if (res == RESULT_OK) {
                 if (camUri != null) r = new Uri[]{camUri};
-                else r = WebChromeClient.FileChooserParams.parseResult(res, d);
+                else r = parseUris(d);
             }
             chooser.onReceiveValue(r); chooser = null;
         }
+    }
+    static Uri[] parseUris(Intent d) {
+        if (d == null) return null;
+        if (d.getClipData() != null) {
+            Uri[] u = new Uri[d.getClipData().getItemCount()];
+            for (int i = 0; i < u.length; i++) u[i] = d.getClipData().getItemAt(i).getUri();
+            return u;
+        }
+        return d.getData() != null ? new Uri[]{d.getData()} : null;
     }
     @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); web.saveState(b); }
     @Override public void onBackPressed() { if (web.canGoBack()) web.goBack(); else super.onBackPressed(); }
